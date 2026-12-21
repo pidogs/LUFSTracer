@@ -35,8 +35,10 @@ class HistoryManager(private val context: Context) {
             val type = object : TypeToken<List<HistoryEntry>>() {}.type
             val entries: List<HistoryEntry> = gson.fromJson(json, type) ?: emptyList()
 
-            // Return sorted by newest first
-            entries.sortedByDescending { it.timestamp }
+            // Return sorted by newest first, normalizing any legacy entries lacking timeline fields
+            entries
+                .map { it.copy(metrics = it.metrics.sanitized()) }
+                .sortedByDescending { it.timestamp }
         } catch (e: Exception) {
             e.printStackTrace()
             emptyList()

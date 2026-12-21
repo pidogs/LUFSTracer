@@ -443,9 +443,10 @@ class LufsAnalyzer(
         val momentary = computeMomentaryMax(powers)
         val stValues = computeShortTermValues(powers)
         val shortTerm = if (stValues.isNotEmpty()) stValues.max() else integrated
+        val shortTermTimeline = FloatArray(stValues.size) { stValues[it].toFloat() }
         val histogram = buildHistogram(stValues)
-        val minval = histogram[0].rangeStartDb
-        val maxval = histogram.last().rangeStartDb
+        val minval = histogram.firstOrNull()?.rangeStartDb ?: -70
+        val maxval = histogram.lastOrNull()?.rangeStartDb ?: 0
         val lra = computeLra(stValues)
 
         val tpPerCh = truePeakDetector.getTruePeakDb()
@@ -485,6 +486,9 @@ class LufsAnalyzer(
             leftRightShift = calculateLrShift(),
             channelMetrics = channelMetrics,
             shortTermHistogram = histogram,
+            shortTermTimeline = shortTermTimeline,
+            shortTermStepSeconds = 0.1,
+            shortTermStartOffsetSeconds = 1.5,
             histogramMin = minval,
             histogramMax = maxval,
             duration = 0.0
@@ -551,7 +555,7 @@ class LufsAnalyzer(
 
         for (i in 1 until stCount) {
             sum += powers[i + stWindow - 1] - powers[i - 1]
-            lSt[i] = -0.691 + 10.0 * log10(sum / stWindow + 1e-12)
+            lSt[i] = -0.691 + 10.0 * log10(sum.coerceAtLeast(0.0) / stWindow + 1e-12)
         }
         return lSt
     }

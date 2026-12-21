@@ -28,9 +28,11 @@ fun DecoderActiveScreen(
     etaTimestampMs: Long = 0L,
     audioInfo: DecodedAudioInfo?,
     metrics: LufsMetrics?,
+    timelineState: LufsTimelineState,
     statusText: String,
     onPickNewAudioClick: () -> Unit,
-    onCancelClick: () -> Unit = {}
+    onCancelClick: () -> Unit = {},
+    onExpandTimelineFullscreen: () -> Unit = {}
 ) {
     Column(
         modifier = modifier
@@ -186,7 +188,9 @@ fun DecoderActiveScreen(
             metrics?.let { m ->
                 LoudnessTabs(
                     metrics = m,
-                    channelList = audioInfo?.channelList
+                    channelList = audioInfo?.channelList,
+                    timelineState = timelineState,
+                    onExpandTimelineFullscreen = onExpandTimelineFullscreen
                 )
             }
 

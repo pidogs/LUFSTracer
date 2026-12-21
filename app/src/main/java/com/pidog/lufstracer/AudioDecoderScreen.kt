@@ -38,8 +38,18 @@ fun AudioDecoderScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var showClearDbDialog by remember { mutableStateOf(false) }
 
-    // Intercept system back button to return to home screen
-    BackHandler(enabled = viewModel.hasStarted) {
+    val currentMetrics = viewModel.metrics
+    var isTimelineFullscreen by remember { mutableStateOf(false) }
+    val timelineState = rememberLufsTimelineState(currentMetrics)
+
+    LaunchedEffect(currentMetrics) {
+        if (currentMetrics == null || currentMetrics.shortTermTimeline.isEmpty()) {
+            isTimelineFullscreen = false
+        }
+    }
+
+    // Intercept system back button to return to home screen (unless exiting fullscreen timeline)
+    BackHandler(enabled = viewModel.hasStarted && !isTimelineFullscreen) {
         viewModel.resetToHome()
     }
 
@@ -48,6 +58,7 @@ fun AudioDecoderScreen(
     ) { result ->
         val uri = result.data?.data
         if (uri != null) {
+            isTimelineFullscreen = false
             viewModel.startDecoding(uri)
         }
     }
@@ -106,116 +117,128 @@ fun AudioDecoderScreen(
         )
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "LUFS Tracer",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        if (viewModel.isDbPaused) {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Surface(
-                                color = MaterialTheme.colorScheme.errorContainer,
-                                shape = RoundedCornerShape(4.dp)
+    if (isTimelineFullscreen && currentMetrics != null && currentMetrics.shortTermTimeline.isNotEmpty()) {
+        FullscreenLufsTimelineScreen(
+            fileName = viewModel.fileName,
+            metrics = currentMetrics,
+            state = timelineState,
+            onExitFullscreen = { isTimelineFullscreen = false },
+            modifier = modifier
+        )
+    } else {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "LUFS Tracer",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (viewModel.isDbPaused) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = "DB PAUSED",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    navigationIcon = {
+                        if (viewModel.hasStarted) {
+                            IconButton(onClick = { viewModel.resetToHome() }) {
+                                Icon(
+                                    imageVector = Icons.Default.Home,
+                                    contentDescription = "Home"
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        Box {
+                            IconButton(onClick = { menuExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "Menu"
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false }
                             ) {
-                                Text(
-                                    text = "DB PAUSED",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(if (viewModel.isDbPaused) "Resume DB" else "Pause DB (until reload)")
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (viewModel.isDbPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        viewModel.togglePauseDb()
+                                        val toastMsg = if (viewModel.isDbPaused) "Database paused until app reload" else "Database resumed"
+                                        Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Clear DB") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        showClearDbDialog = true
+                                    }
                                 )
                             }
                         }
                     }
-                },
-                navigationIcon = {
-                    if (viewModel.hasStarted) {
-                        IconButton(onClick = { viewModel.resetToHome() }) {
-                            Icon(
-                                imageVector = Icons.Default.Home,
-                                contentDescription = "Home"
-                            )
-                        }
+                )
+            },
+            modifier = modifier
+        ) { innerPadding ->
+            if (!viewModel.hasStarted) {
+                DecoderIdleScreen(
+                    modifier = Modifier.padding(innerPadding),
+                    recentFiles = recentFileEntries,
+                    onPickAudioClick = onPickFile,
+                    onHistoryItemClick = { entry ->
+                        viewModel.selectHistoryItem(entry.id)
                     }
-                },
-                actions = {
-                    Box {
-                        IconButton(onClick = { menuExpanded = true }) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "Menu"
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = menuExpanded,
-                            onDismissRequest = { menuExpanded = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(if (viewModel.isDbPaused) "Resume DB" else "Pause DB (until reload)")
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = if (viewModel.isDbPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                                        contentDescription = null
-                                    )
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    viewModel.togglePauseDb()
-                                    val toastMsg = if (viewModel.isDbPaused) "Database paused until app reload" else "Database resumed"
-                                    Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Clear DB") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = null
-                                    )
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    showClearDbDialog = true
-                                }
-                            )
-                        }
-                    }
-                }
-            )
-        },
-        modifier = modifier
-    ) { innerPadding ->
-        if (!viewModel.hasStarted) {
-            DecoderIdleScreen(
-                modifier = Modifier.padding(innerPadding),
-                recentFiles = recentFileEntries,
-                onPickAudioClick = onPickFile,
-                onHistoryItemClick = { entry ->
-                    viewModel.selectHistoryItem(entry.id)
-                }
-            )
-        } else {
-            DecoderActiveScreen(
-                modifier = Modifier.padding(innerPadding),
-                isDecoding = viewModel.isDecoding,
-                isProcessingPhase = viewModel.isProcessingPhase,
-                progress = viewModel.progress,
-                fileName = viewModel.fileName,
-                elapsedTime = viewModel.elapsedTime,
-                predictedRemaining = viewModel.predictedRemaining,
-                etaTimestampMs = viewModel.etaTimestampMs,
-                audioInfo = viewModel.audioInfo,
-                metrics = viewModel.metrics,
-                statusText = viewModel.statusText,
-                onPickNewAudioClick = onPickFile,
-                onCancelClick = { viewModel.cancelDecoding() }
-            )
+                )
+            } else {
+                DecoderActiveScreen(
+                    modifier = Modifier.padding(innerPadding),
+                    isDecoding = viewModel.isDecoding,
+                    isProcessingPhase = viewModel.isProcessingPhase,
+                    progress = viewModel.progress,
+                    fileName = viewModel.fileName,
+                    elapsedTime = viewModel.elapsedTime,
+                    predictedRemaining = viewModel.predictedRemaining,
+                    etaTimestampMs = viewModel.etaTimestampMs,
+                    audioInfo = viewModel.audioInfo,
+                    metrics = viewModel.metrics,
+                    timelineState = timelineState,
+                    statusText = viewModel.statusText,
+                    onPickNewAudioClick = onPickFile,
+                    onCancelClick = { viewModel.cancelDecoding() },
+                    onExpandTimelineFullscreen = { isTimelineFullscreen = true }
+                )
+            }
         }
     }
 

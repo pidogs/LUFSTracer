@@ -74,7 +74,9 @@ fun MetricCard(label: String, value: String, modifier: Modifier = Modifier) {
 @Composable
 fun LoudnessTabs(
     metrics: LufsMetrics,
-    channelList: List<ChannelMetadata>?
+    channelList: List<ChannelMetadata>?,
+    timelineState: LufsTimelineState,
+    onExpandTimelineFullscreen: () -> Unit
 ) {
     val channelMetrics = metrics.channelMetrics
     val tabs = mutableListOf("Combined")
@@ -109,7 +111,11 @@ fun LoudnessTabs(
         Spacer(modifier = Modifier.height(12.dp))
 
         when (selectedTabIndex) {
-            0 -> CombinedMetricsGrid(metrics = metrics)
+            0 -> CombinedMetricsGrid(
+                metrics = metrics,
+                timelineState = timelineState,
+                onExpandTimelineFullscreen = onExpandTimelineFullscreen
+            )
             else -> {
                 val cm = channelMetrics.getOrNull(selectedTabIndex - 1)
                 if (cm != null) {
@@ -124,7 +130,11 @@ fun LoudnessTabs(
 }
 
 @Composable
-fun CombinedMetricsGrid(metrics: LufsMetrics) {
+fun CombinedMetricsGrid(
+    metrics: LufsMetrics,
+    timelineState: LufsTimelineState,
+    onExpandTimelineFullscreen: () -> Unit
+) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = "Loudness Metrics (All Channels)",
@@ -178,6 +188,15 @@ fun CombinedMetricsGrid(metrics: LufsMetrics) {
                 minVal = metrics.histogramMin,
                 maxVal = metrics.histogramMax,
                 duration = metrics.duration
+            )
+        }
+        if (metrics.shortTermTimeline.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(16.dp))
+            ShortTermTimelineCard(
+                metrics = metrics,
+                state = timelineState,
+                onExpandFullscreen = onExpandTimelineFullscreen,
+                modifier = Modifier.fillMaxWidth()
             )
         }
     }
@@ -277,19 +296,16 @@ fun ShortTermHistogramChart(
     if (trimmed.isEmpty()) return
 
     val maxCount = trimmed.maxOf { it.count }
+    val peakIndex = trimmed.indexOfFirst { it.count == maxCount }
     val colorScheme = MaterialTheme.colorScheme
     val barColor = colorScheme.primary
     val zeroBarColor = colorScheme.outlineVariant
     val integratedLineColor = colorScheme.error
+    val peakLineColor = colorScheme.tertiary
     val labelColor = colorScheme.onSurface
     val textMeasurer = rememberTextMeasurer()
-    val dbScale = ((endIndex - startIndex) / 10)
-    var numScale = false
-    if (dbScale > 15){
-        numScale = false
-    }else{
-        numScale = true
-    }
+    val dbScale = ((endIndex - startIndex) / 10).coerceAtLeast(1)
+    val numScale = dbScale <= 15
 
     Card(
         modifier = modifier,
@@ -311,19 +327,68 @@ fun ShortTermHistogramChart(
             Spacer(modifier = Modifier.height(12.dp))
 
             val labelHeight = 36.dp
-            val topPadding = 20.dp
 
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(290.dp)
             ) {
-                val topPad = topPadding.toPx()
+                val pillPadH = 4.dp.toPx()
+                val pillPadV = 2.dp.toPx()
+                val pillGap = 4.dp.toPx()
                 val labelH = labelHeight.toPx()
-                val barAreaHeight = size.height - labelH - topPad
                 val barCount = trimmed.size
                 val colW = size.width / barCount
                 val gap = (0.5.dp).toPx()
+
+                // Pre-measure Integrated & Peak indicator pills so we can prevent overlap cleanly
+                val intDb10 = floor(integrated * 10).toInt()
+                val intMatchIndex = trimmed.indexOfFirst { it.rangeStartDb == intDb10 }
+                val intLineX = if (intMatchIndex >= 0) (intMatchIndex + 0.5f) * colW else null
+                val intLabelResult = if (intLineX != null) {
+                    textMeasurer.measure(
+                        text = "Int ${"%.1f".format(integrated)} LUFS",
+                        style = ComposeTextStyle(
+                            fontSize = 10.sp,
+                            color = integratedLineColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                } else null
+
+                val peakLineX = if (peakIndex >= 0) (peakIndex + 0.5f) * colW else null
+                val peakDb = if (peakIndex >= 0) trimmed[peakIndex].rangeStartDb / 10.0 else null
+                val peakLabelResult = if (peakLineX != null && peakDb != null) {
+                    textMeasurer.measure(
+                        text = "Peak ${"%.1f".format(peakDb)} LUFS",
+                        style = ComposeTextStyle(
+                            fontSize = 10.sp,
+                            color = peakLineColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                } else null
+
+                val intPillW = intLabelResult?.let { it.size.width + pillPadH * 2 } ?: 0f
+                val intPillH = intLabelResult?.let { it.size.height + pillPadV * 2 } ?: 0f
+                val peakPillW = peakLabelResult?.let { it.size.width + pillPadH * 2 } ?: 0f
+                val peakPillH = peakLabelResult?.let { it.size.height + pillPadV * 2 } ?: 0f
+
+                val intPillX = intLineX?.let { (it - intPillW / 2f).coerceIn(0f, (size.width - intPillW).coerceAtLeast(0f)) } ?: 0f
+                val peakPillX = peakLineX?.let { (it - peakPillW / 2f).coerceIn(0f, (size.width - peakPillW).coerceAtLeast(0f)) } ?: 0f
+
+                val pillsOverlap = intLineX != null && peakLineX != null &&
+                    intPillX < peakPillX + peakPillW + pillGap &&
+                    peakPillX < intPillX + intPillW + pillGap
+
+                val intPillY = 0f
+                val peakPillY = if (pillsOverlap) intPillH + 3.dp.toPx() else 0f
+                val topPad = if (pillsOverlap) {
+                    peakPillY + peakPillH + 6.dp.toPx()
+                } else {
+                    maxOf(intPillH, peakPillH, 20.dp.toPx()) + 4.dp.toPx()
+                }
+                val barAreaHeight = (size.height - labelH - topPad).coerceAtLeast(1f)
 
                 // --- Draw all bars first ---
                 trimmed.forEachIndexed { index, bucket ->
@@ -360,7 +425,6 @@ fun ShortTermHistogramChart(
 
                     if (bucket.rangeStartDb % dbScale == 0) {
                         val labelText = if (numScale) "${bucket.rangeStartDb / 10.0}" else "${bucket.rangeStartDb / 10}"
-//                        val labelText = "${numScale}"
                         val labelResult = textMeasurer.measure(
                             text = labelText,
                             style = ComposeTextStyle(
@@ -386,62 +450,70 @@ fun ShortTermHistogramChart(
                     strokeWidth = 1.dp.toPx()
                 )
 
-                // --- Integrated loudness overlay line + label ---
-                val intDb10 = floor(integrated * 10).toInt()
-                val matchIndex = trimmed.indexOfFirst {
-                    it.rangeStartDb == intDb10
-                }
-                if (matchIndex >= 0) {
-                    val lineX = (matchIndex + 0.5f) * colW
-
-                    // Vertical line over the bars
+                // --- Dashed vertical lines (drawn behind indicator boxes) ---
+                if (peakLineX != null) {
                     drawLine(
-                        color = integratedLineColor,
-                        start = Offset(lineX, topPad),
-                        end = Offset(lineX, topPad + barAreaHeight),
+                        color = peakLineColor,
+                        start = Offset(peakLineX, peakPillY + peakPillH),
+                        end = Offset(peakLineX, topPad + barAreaHeight),
                         strokeWidth = 1.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(
                             floatArrayOf(6.dp.toPx(), 4.dp.toPx())
                         )
                     )
+                }
 
-                    // Label pinned to top
-                    val dbText = String.format("%.1f", integrated)
-                    val intLabelResult = textMeasurer.measure(
-                        text = "$dbText LUFS",
-                        style = ComposeTextStyle(
-                            fontSize = 10.sp,
-                            color = integratedLineColor,
-                            fontWeight = FontWeight.Bold
+                if (intLineX != null) {
+                    drawLine(
+                        color = integratedLineColor,
+                        start = Offset(intLineX, intPillY + intPillH),
+                        end = Offset(intLineX, topPad + barAreaHeight),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(
+                            floatArrayOf(6.dp.toPx(), 4.dp.toPx())
                         )
                     )
+                }
 
-                    // Background pill behind label
-                    val pillPadH = 4.dp.toPx()
-                    val pillPadV = 2.dp.toPx()
-                    val pillW = intLabelResult.size.width + pillPadH * 2
-                    val pillH = intLabelResult.size.height + pillPadV * 2
-
-                    // Clamp so label stays within canvas
-                    val rawLabelX = lineX - pillW / 2f
-                    val clampedX = rawLabelX.coerceIn(0f, size.width - pillW)
-
+                // --- Histogram Peak (Mode) indicator box ---
+                if (peakLineX != null && peakLabelResult != null) {
                     drawRoundRect(
                         color = colorScheme.surfaceVariant,
-                        topLeft = Offset(clampedX, 0f),
-                        size = Size(pillW, pillH),
+                        topLeft = Offset(peakPillX, peakPillY),
+                        size = Size(peakPillW, peakPillH),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                    )
+                    drawRoundRect(
+                        color = peakLineColor.copy(alpha = 0.45f),
+                        topLeft = Offset(peakPillX, peakPillY),
+                        size = Size(peakPillW, peakPillH),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                        style = Stroke(width = 1.dp.toPx())
+                    )
+                    drawText(
+                        textLayoutResult = peakLabelResult,
+                        topLeft = Offset(peakPillX + pillPadH, peakPillY + pillPadV)
+                    )
+                }
+
+                // --- Integrated loudness indicator box ---
+                if (intLineX != null && intLabelResult != null) {
+                    drawRoundRect(
+                        color = colorScheme.surfaceVariant,
+                        topLeft = Offset(intPillX, intPillY),
+                        size = Size(intPillW, intPillH),
                         cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                     )
                     drawRoundRect(
                         color = integratedLineColor.copy(alpha = 0.3f),
-                        topLeft = Offset(clampedX, 0f),
-                        size = Size(pillW, pillH),
+                        topLeft = Offset(intPillX, intPillY),
+                        size = Size(intPillW, intPillH),
                         cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
                         style = Stroke(width = 1.dp.toPx())
                     )
                     drawText(
                         textLayoutResult = intLabelResult,
-                        topLeft = Offset(clampedX + pillPadH, pillPadV)
+                        topLeft = Offset(intPillX + pillPadH, intPillY + pillPadV)
                     )
                 }
             }

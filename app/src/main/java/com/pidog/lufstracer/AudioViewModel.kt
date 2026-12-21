@@ -145,9 +145,14 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectHistoryItem(id: String) {
         val entry = recentHistory.find { it.id == id } ?: return
+        val cachedInfo = dbHelper.getCachedResultByUri(entry.fileUri)
         fileName = entry.fileName
-        metrics = entry.metrics
-        audioInfo = dbHelper.getCachedResultByUri(entry.fileUri)
+        metrics = if (entry.metrics.shortTermTimeline.isEmpty() && cachedInfo?.lufsMetrics?.shortTermTimeline?.isNotEmpty() == true) {
+            cachedInfo.lufsMetrics
+        } else {
+            entry.metrics
+        }
+        audioInfo = cachedInfo
         statusText = "Analysis complete!"
         hasStarted = true
         isDecoding = false

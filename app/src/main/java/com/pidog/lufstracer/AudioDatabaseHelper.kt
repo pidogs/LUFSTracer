@@ -14,7 +14,7 @@ class AudioDatabaseHelper(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "lufs_tracer_cache.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
         private const val TABLE_NAME = "file_analysis_cache"
 
         private const val COLUMN_HASH = "file_hash"
@@ -56,7 +56,8 @@ class AudioDatabaseHelper(context: Context) :
             if (it.moveToFirst()) {
                 val json = it.getString(it.getColumnIndexOrThrow(COLUMN_AUDIO_INFO))
                 try {
-                    gson.fromJson(json, DecodedAudioInfo::class.java)
+                    val info = gson.fromJson(json, DecodedAudioInfo::class.java)
+                    info?.copy(lufsMetrics = info.lufsMetrics?.sanitized())
                 } catch (e: Exception) {
                     e.printStackTrace()
                     null
@@ -81,7 +82,8 @@ class AudioDatabaseHelper(context: Context) :
             if (it.moveToFirst()) {
                 val json = it.getString(it.getColumnIndexOrThrow(COLUMN_AUDIO_INFO))
                 try {
-                    gson.fromJson(json, DecodedAudioInfo::class.java)
+                    val info = gson.fromJson(json, DecodedAudioInfo::class.java)
+                    info?.copy(lufsMetrics = info.lufsMetrics?.sanitized())
                 } catch (e: Exception) {
                     e.printStackTrace()
                     null
