@@ -13,8 +13,14 @@ data class HistoryEntry(
     val fileUri: String, // Store the URI or path so you know what file it was
     val timestamp: Long = System.currentTimeMillis(),
     val metrics: LufsMetrics,
-    val processingTimeMs: Long = 0L
-)
+    val processingTimeMs: Long = 0L,
+    val analysisDataVersion: Int = CURRENT_ANALYSIS_DATA_VERSION,
+    val appVersionCode: Int = 0,
+    val appVersionName: String? = null
+) {
+    val isOutdated: Boolean
+        get() = isAnalysisDataOutdated(analysisDataVersion) || metrics.isOutdated
+}
 
 class HistoryManager(private val context: Context) {
 
@@ -35,9 +41,32 @@ class HistoryManager(private val context: Context) {
             val type = object : TypeToken<List<HistoryEntry>>() {}.type
             val entries: List<HistoryEntry> = gson.fromJson(json, type) ?: emptyList()
 
-            // Return sorted by newest first, normalizing any legacy entries lacking timeline fields
+            // Return sorted by newest first, normalizing any legacy entries lacking timeline or version fields
             entries
-                .map { it.copy(metrics = it.metrics.sanitized()) }
+                .map { entry ->
+                    val sanitizedMetrics = entry.metrics.sanitized()
+                    val resolvedAnalysisVersion = if (entry.analysisDataVersion > 0) {
+                        entry.analysisDataVersion
+                    } else {
+                        sanitizedMetrics.analysisDataVersion
+                    }
+                    val resolvedAppVersionCode = if (entry.appVersionCode > 0) {
+                        entry.appVersionCode
+                    } else {
+                        sanitizedMetrics.appVersionCode
+                    }
+                    val resolvedAppVersionName = entry.appVersionName ?: sanitizedMetrics.appVersionName
+                    entry.copy(
+                        metrics = sanitizedMetrics.copy(
+                            analysisDataVersion = resolvedAnalysisVersion,
+                            appVersionCode = resolvedAppVersionCode,
+                            appVersionName = resolvedAppVersionName
+                        ),
+                        analysisDataVersion = resolvedAnalysisVersion,
+                        appVersionCode = resolvedAppVersionCode,
+                        appVersionName = resolvedAppVersionName
+                    )
+                }
                 .sortedByDescending { it.timestamp }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -53,7 +82,10 @@ class HistoryManager(private val context: Context) {
         fileName: String,
         fileUri: String,
         metrics: LufsMetrics,
-        processingTimeMs: Long = 0L
+        processingTimeMs: Long = 0L,
+        analysisDataVersion: Int = metrics.analysisDataVersion,
+        appVersionCode: Int = metrics.appVersionCode,
+        appVersionName: String? = metrics.appVersionName
     ) {
         val currentHistory = loadHistory().toMutableList()
 
@@ -64,7 +96,10 @@ class HistoryManager(private val context: Context) {
             fileName = fileName,
             fileUri = fileUri,
             metrics = metrics,
-            processingTimeMs = processingTimeMs
+            processingTimeMs = processingTimeMs,
+            analysisDataVersion = analysisDataVersion,
+            appVersionCode = appVersionCode,
+            appVersionName = appVersionName
         )
 
         currentHistory.add(0, newEntry) // Add to top

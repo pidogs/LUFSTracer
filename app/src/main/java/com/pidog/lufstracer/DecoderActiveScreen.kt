@@ -6,6 +6,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -29,10 +30,17 @@ fun DecoderActiveScreen(
     audioInfo: DecodedAudioInfo?,
     metrics: LufsMetrics?,
     timelineState: LufsTimelineState,
+    histogramState: LufsHistogramState,
+    isResultOutdated: Boolean = false,
+    canReanalyze: Boolean = false,
+    analyzedAppVersionName: String? = null,
+    analyzedDataVersion: Int = CURRENT_ANALYSIS_DATA_VERSION,
     statusText: String,
     onPickNewAudioClick: () -> Unit,
     onCancelClick: () -> Unit = {},
-    onExpandTimelineFullscreen: () -> Unit = {}
+    onReanalyzeClick: () -> Unit = {},
+    onExpandTimelineFullscreen: () -> Unit = {},
+    onExpandHistogramFullscreen: () -> Unit = {}
 ) {
     Column(
         modifier = modifier
@@ -155,6 +163,62 @@ fun DecoderActiveScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            if (!isDecoding && isResultOutdated && metrics != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Saved with an older data format",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            val originText = when {
+                                !analyzedAppVersionName.isNullOrBlank() ->
+                                    "Analyzed with v$analyzedAppVersionName (format v$analyzedDataVersion)."
+                                analyzedDataVersion > 0 ->
+                                    "Analyzed with format v$analyzedDataVersion."
+                                else ->
+                                    "Analyzed before version tracking was added."
+                            }
+                            Text(
+                                text = "$originText Re-analyze to update with the latest metrics.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        if (canReanalyze) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            FilledTonalButton(
+                                onClick = onReanalyzeClick,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Re-analyze",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Re-analyze", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
             audioInfo?.let { info ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -179,6 +243,15 @@ fun DecoderActiveScreen(
                         if (info.processingTimeMs > 0) {
                             Text("Processing Time: ${"%.2f".format(info.processingTimeMs / 1000.0)}s (${info.processingTimeMs} ms)")
                         }
+                        val versionLabel = when {
+                            !analyzedAppVersionName.isNullOrBlank() ->
+                                "v$analyzedAppVersionName (format v$analyzedDataVersion)"
+                            analyzedDataVersion > 0 ->
+                                "Format v$analyzedDataVersion"
+                            else ->
+                                "Legacy format"
+                        }
+                        Text("Analyzed With: $versionLabel")
                     }
                 }
             }
@@ -190,7 +263,9 @@ fun DecoderActiveScreen(
                     metrics = m,
                     channelList = audioInfo?.channelList,
                     timelineState = timelineState,
-                    onExpandTimelineFullscreen = onExpandTimelineFullscreen
+                    histogramState = histogramState,
+                    onExpandTimelineFullscreen = onExpandTimelineFullscreen,
+                    onExpandHistogramFullscreen = onExpandHistogramFullscreen
                 )
             }
 

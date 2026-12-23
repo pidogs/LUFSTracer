@@ -127,7 +127,7 @@ private val TARGET_LUFS_PRESETS = listOf(
     TargetLufsPreset(null, "Off", "Off")
 )
 
-private fun targetReferenceColor(surfaceColor: Color): Color {
+internal fun targetReferenceColor(surfaceColor: Color): Color {
     return if (surfaceColor.luminance() < 0.5f) {
         Color(0xFF4ADE80)
     } else {
@@ -136,7 +136,7 @@ private fun targetReferenceColor(surfaceColor: Color): Color {
 }
 
 @Composable
-private fun TargetLufsSelector(
+internal fun TargetLufsSelector(
     targetLufs: Float?,
     onSelectTarget: (Float?) -> Unit
 ) {
@@ -1071,7 +1071,7 @@ private fun LufsTimelineCanvas(
     }
 }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null

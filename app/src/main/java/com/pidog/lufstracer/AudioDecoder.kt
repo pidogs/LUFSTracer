@@ -38,8 +38,14 @@ data class DecodedAudioInfo(
     val totalPcmBytes: Long,
     val durationSeconds: Double,
     val lufsMetrics: LufsMetrics? = null,
-    val processingTimeMs: Long = 0L
-)
+    val processingTimeMs: Long = 0L,
+    val analysisDataVersion: Int = CURRENT_ANALYSIS_DATA_VERSION,
+    val appVersionCode: Int = 0,
+    val appVersionName: String? = null
+) {
+    val isOutdated: Boolean
+        get() = isAnalysisDataOutdated(analysisDataVersion) || (lufsMetrics?.isOutdated == true)
+}
 
 object AudioChannelMapper {
     private val CHANNEL_MAP = linkedMapOf(

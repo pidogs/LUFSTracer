@@ -68,6 +68,14 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
 
     var fileName by mutableStateOf("")
         private set
+    var currentFileUri by mutableStateOf<String?>(null)
+        private set
+    var isCurrentResultOutdated by mutableStateOf(false)
+        private set
+    var currentAppVersionName by mutableStateOf<String?>(null)
+        private set
+    var currentAnalysisDataVersion by mutableStateOf(CURRENT_ANALYSIS_DATA_VERSION)
+        private set
     var isProcessingPhase by mutableStateOf(false)
         private set
     var hasStarted by mutableStateOf(false)
@@ -128,6 +136,10 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
         hasStarted = false
         metrics = null
         audioInfo = null
+        currentFileUri = null
+        isCurrentResultOutdated = false
+        currentAppVersionName = null
+        currentAnalysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION
         progress = 0f
         latestProgressSnapshot = ProgressSnapshot(0f, 0L)
         etaTimestampMs = 0L
@@ -147,22 +159,49 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
         val entry = recentHistory.find { it.id == id } ?: return
         val cachedInfo = dbHelper.getCachedResultByUri(entry.fileUri)
         fileName = entry.fileName
-        metrics = if (entry.metrics.shortTermTimeline.isEmpty() && cachedInfo?.lufsMetrics?.shortTermTimeline?.isNotEmpty() == true) {
-            cachedInfo.lufsMetrics
-        } else {
-            entry.metrics
-        }
+        currentFileUri = entry.fileUri
+
+        val cachedMetrics = cachedInfo?.lufsMetrics
+        val useCachedMetrics = cachedMetrics != null && (
+            (!cachedInfo.isOutdated && entry.isOutdated) ||
+                (entry.metrics.shortTermTimeline.isEmpty() && cachedMetrics.shortTermTimeline.isNotEmpty())
+            )
+        val resolvedMetrics = if (useCachedMetrics) cachedMetrics!! else entry.metrics
+
+        metrics = resolvedMetrics
         audioInfo = cachedInfo
+        isCurrentResultOutdated = resolvedMetrics.isOutdated || (cachedInfo != null && cachedInfo.isOutdated)
+        currentAppVersionName = resolvedMetrics.appVersionName ?: cachedInfo?.appVersionName ?: entry.appVersionName
+        currentAnalysisDataVersion = resolvedMetrics.analysisDataVersion
         statusText = "Analysis complete!"
         hasStarted = true
         isDecoding = false
         isProcessingPhase = false
+
+        if (useCachedMetrics && !dbPausedFlag && !cachedInfo!!.isOutdated) {
+            historyManager.saveEntry(
+                fileName = entry.fileName,
+                fileUri = entry.fileUri,
+                metrics = resolvedMetrics,
+                processingTimeMs = cachedInfo.processingTimeMs,
+                analysisDataVersion = cachedInfo.analysisDataVersion,
+                appVersionCode = cachedInfo.appVersionCode,
+                appVersionName = cachedInfo.appVersionName
+            )
+            loadHistory()
+        }
     }
 
-    fun startDecoding(uri: Uri) {
+    fun reanalyzeCurrentFile() {
+        val uriStr = currentFileUri ?: return
+        startDecoding(Uri.parse(uriStr), forceReanalyze = true)
+    }
+
+    fun startDecoding(uri: Uri, forceReanalyze: Boolean = false) {
         val app = getApplication<Application>()
         saveLastSelectedUri(app, uri)
         fileName = getFileNameFromUri(app, uri)
+        currentFileUri = uri.toString()
 
         try {
             val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -172,18 +211,29 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val precomputedFileHash = if (!dbPausedFlag) compute100kHash(app, uri) else null
-        if (precomputedFileHash != null) {
+        if (!forceReanalyze && precomputedFileHash != null) {
             val cachedInfo = dbHelper.getCachedResult(precomputedFileHash)
-            if (cachedInfo != null) {
+            if (cachedInfo != null && !cachedInfo.isOutdated) {
                 audioInfo = cachedInfo
                 metrics = cachedInfo.lufsMetrics
+                isCurrentResultOutdated = false
+                currentAppVersionName = cachedInfo.appVersionName ?: cachedInfo.lufsMetrics?.appVersionName
+                currentAnalysisDataVersion = cachedInfo.analysisDataVersion
                 statusText = "Analysis complete!"
                 hasStarted = true
                 isDecoding = false
                 isProcessingPhase = false
                 progress = 1f
                 cachedInfo.lufsMetrics?.let { m ->
-                    historyManager.saveEntry(fileName, uri.toString(), m, cachedInfo.processingTimeMs)
+                    historyManager.saveEntry(
+                        fileName = fileName,
+                        fileUri = uri.toString(),
+                        metrics = m,
+                        processingTimeMs = cachedInfo.processingTimeMs,
+                        analysisDataVersion = cachedInfo.analysisDataVersion,
+                        appVersionCode = cachedInfo.appVersionCode,
+                        appVersionName = cachedInfo.appVersionName
+                    )
                     loadHistory()
                 }
                 return
@@ -193,6 +243,9 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
         hasStarted = true
         isDecoding = true
         isProcessingPhase = false
+        isCurrentResultOutdated = false
+        currentAppVersionName = BuildConfig.VERSION_NAME
+        currentAnalysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION
         progress = 0f
         latestProgressSnapshot = ProgressSnapshot(0f, 0L)
         startTime = System.currentTimeMillis()
@@ -307,10 +360,24 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
                 res.fold(
                     onSuccess = { info ->
                         val totalProcessTime = System.currentTimeMillis() - startTime
-                        val finalInfo = info.copy(processingTimeMs = totalProcessTime)
+                        val versionedMetrics = info.lufsMetrics?.copy(
+                            analysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION,
+                            appVersionCode = BuildConfig.VERSION_CODE,
+                            appVersionName = BuildConfig.VERSION_NAME
+                        )
+                        val finalInfo = info.copy(
+                            lufsMetrics = versionedMetrics,
+                            processingTimeMs = totalProcessTime,
+                            analysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION,
+                            appVersionCode = BuildConfig.VERSION_CODE,
+                            appVersionName = BuildConfig.VERSION_NAME
+                        )
 
                         audioInfo = finalInfo
                         metrics = finalInfo.lufsMetrics
+                        isCurrentResultOutdated = false
+                        currentAppVersionName = BuildConfig.VERSION_NAME
+                        currentAnalysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION
                         statusText = "Analysis complete!"
 
                         if (!dbPausedFlag) {
@@ -320,7 +387,15 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
                             }
 
                             finalInfo.lufsMetrics?.let { m ->
-                                historyManager.saveEntry(fileName, uri.toString(), m, totalProcessTime)
+                                historyManager.saveEntry(
+                                    fileName = fileName,
+                                    fileUri = uri.toString(),
+                                    metrics = m,
+                                    processingTimeMs = totalProcessTime,
+                                    analysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION,
+                                    appVersionCode = BuildConfig.VERSION_CODE,
+                                    appVersionName = BuildConfig.VERSION_NAME
+                                )
                                 loadHistory()
                             }
                         }

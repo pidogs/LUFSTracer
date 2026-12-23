@@ -165,8 +165,15 @@ private fun HistoryItemCard(
     onClick: () -> Unit
 ) {
     val dateFormat = SimpleDateFormat("MMM dd, yyyy • HH:mm", Locale.getDefault())
-    val dateString = dateFormat.format(Date(entry.timestamp)) +
-            if (entry.processingTimeMs > 0) " • ${"%.1f".format(entry.processingTimeMs / 1000.0)}s" else ""
+    val dateString = buildString {
+        append(dateFormat.format(Date(entry.timestamp)))
+        if (entry.processingTimeMs > 0) {
+            append(" • ${"%.1f".format(entry.processingTimeMs / 1000.0)}s")
+        }
+        if (!entry.appVersionName.isNullOrBlank()) {
+            append(" • v${entry.appVersionName}")
+        }
+    }
 
     Card(
         modifier = Modifier
@@ -192,11 +199,32 @@ private fun HistoryItemCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = dateString,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = dateString,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (entry.isOutdated) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = "Older format",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.width(16.dp))

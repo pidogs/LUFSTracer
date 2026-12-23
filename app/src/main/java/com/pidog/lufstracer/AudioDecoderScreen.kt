@@ -27,6 +27,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 
+private enum class FullscreenChart {
+    NONE,
+    TIMELINE,
+    HISTOGRAM
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("MissingPermission")
 @Composable
@@ -39,17 +45,28 @@ fun AudioDecoderScreen(
     var showClearDbDialog by remember { mutableStateOf(false) }
 
     val currentMetrics = viewModel.metrics
-    var isTimelineFullscreen by remember { mutableStateOf(false) }
+    var fullscreenChart by remember { mutableStateOf(FullscreenChart.NONE) }
     val timelineState = rememberLufsTimelineState(currentMetrics)
+    val histogramState = rememberLufsHistogramState(currentMetrics)
 
     LaunchedEffect(currentMetrics) {
-        if (currentMetrics == null || currentMetrics.shortTermTimeline.isEmpty()) {
-            isTimelineFullscreen = false
+        when (fullscreenChart) {
+            FullscreenChart.TIMELINE -> {
+                if (currentMetrics == null || currentMetrics.shortTermTimeline.isEmpty()) {
+                    fullscreenChart = FullscreenChart.NONE
+                }
+            }
+            FullscreenChart.HISTOGRAM -> {
+                if (currentMetrics == null || currentMetrics.shortTermHistogram.isEmpty()) {
+                    fullscreenChart = FullscreenChart.NONE
+                }
+            }
+            FullscreenChart.NONE -> Unit
         }
     }
 
-    // Intercept system back button to return to home screen (unless exiting fullscreen timeline)
-    BackHandler(enabled = viewModel.hasStarted && !isTimelineFullscreen) {
+    // Intercept system back button to return to home screen (unless exiting a fullscreen chart)
+    BackHandler(enabled = viewModel.hasStarted && fullscreenChart == FullscreenChart.NONE) {
         viewModel.resetToHome()
     }
 
@@ -58,7 +75,7 @@ fun AudioDecoderScreen(
     ) { result ->
         val uri = result.data?.data
         if (uri != null) {
-            isTimelineFullscreen = false
+            fullscreenChart = FullscreenChart.NONE
             viewModel.startDecoding(uri)
         }
     }
@@ -113,19 +130,36 @@ fun AudioDecoderScreen(
             timestamp = entry.timestamp,
             integratedLufs = entry.metrics.integrated,
             truePeak = entry.metrics.truePeak,
-            processingTimeMs = entry.processingTimeMs
+            processingTimeMs = entry.processingTimeMs,
+            appVersionName = entry.appVersionName,
+            isOutdated = entry.isOutdated
         )
     }
 
-    if (isTimelineFullscreen && currentMetrics != null && currentMetrics.shortTermTimeline.isNotEmpty()) {
-        FullscreenLufsTimelineScreen(
-            fileName = viewModel.fileName,
-            metrics = currentMetrics,
-            state = timelineState,
-            onExitFullscreen = { isTimelineFullscreen = false },
-            modifier = modifier
-        )
-    } else {
+    when {
+        fullscreenChart == FullscreenChart.TIMELINE &&
+            currentMetrics != null &&
+            currentMetrics.shortTermTimeline.isNotEmpty() -> {
+            FullscreenLufsTimelineScreen(
+                fileName = viewModel.fileName,
+                metrics = currentMetrics,
+                state = timelineState,
+                onExitFullscreen = { fullscreenChart = FullscreenChart.NONE },
+                modifier = modifier
+            )
+        }
+        fullscreenChart == FullscreenChart.HISTOGRAM &&
+            currentMetrics != null &&
+            currentMetrics.shortTermHistogram.isNotEmpty() -> {
+            FullscreenLufsHistogramScreen(
+                fileName = viewModel.fileName,
+                metrics = currentMetrics,
+                state = histogramState,
+                onExitFullscreen = { fullscreenChart = FullscreenChart.NONE },
+                modifier = modifier
+            )
+        }
+        else -> {
         Scaffold(
             topBar = {
                 TopAppBar(
@@ -233,12 +267,23 @@ fun AudioDecoderScreen(
                     audioInfo = viewModel.audioInfo,
                     metrics = viewModel.metrics,
                     timelineState = timelineState,
+                    histogramState = histogramState,
+                    isResultOutdated = viewModel.isCurrentResultOutdated,
+                    canReanalyze = viewModel.currentFileUri != null,
+                    analyzedAppVersionName = viewModel.currentAppVersionName,
+                    analyzedDataVersion = viewModel.currentAnalysisDataVersion,
                     statusText = viewModel.statusText,
                     onPickNewAudioClick = onPickFile,
                     onCancelClick = { viewModel.cancelDecoding() },
-                    onExpandTimelineFullscreen = { isTimelineFullscreen = true }
+                    onReanalyzeClick = {
+                        fullscreenChart = FullscreenChart.NONE
+                        viewModel.reanalyzeCurrentFile()
+                    },
+                    onExpandTimelineFullscreen = { fullscreenChart = FullscreenChart.TIMELINE },
+                    onExpandHistogramFullscreen = { fullscreenChart = FullscreenChart.HISTOGRAM }
                 )
             }
+        }
         }
     }
 
