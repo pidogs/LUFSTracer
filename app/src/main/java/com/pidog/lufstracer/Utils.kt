@@ -154,7 +154,7 @@ fun checkAndRequestPermissions(
         } else {
             try {
                 val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                intent.data = Uri.parse("package:${'$'}{context.packageName}")
+                intent.data = Uri.parse("package:${context.packageName}")
                 manageStorageLauncher.launch(intent)
             } catch (e: Exception) {
                 val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
@@ -180,10 +180,11 @@ fun openFilePicker(
 ) {
     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
-        type = "audio/*"
+        type = "*/*"
         putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
             "audio/mpeg", "audio/x-wav", "audio/wav", "audio/mp4",
-            "audio/aac", "audio/flac", "audio/ogg", "application/ogg"
+            "audio/aac", "audio/flac", "audio/ogg", "application/ogg",
+            "audio/webm", "video/webm", "audio/opus", "audio/x-matroska"
         ))
 
         // Use DocumentsContract.EXTRA_INITIAL_URI to open the last used folder

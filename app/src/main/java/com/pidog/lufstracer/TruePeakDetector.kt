@@ -93,17 +93,36 @@ class TruePeakDetector(
     private val truePeakLin = DoubleArray(channelCount) { 0.0 }
     private val samplePeakLin = DoubleArray(channelCount) { 0.0 }
 
-    /** Processes a single channel safely across parallel threads */
-    fun processChannel(ch: Int, samples: DoubleArray, numFrames: Int) {
+    /**
+     * Processes a single channel safely across parallel threads.
+     *
+     * When [tileMaxAbs] is provided (>= 0.0) by the caller, any tile whose peak absolute sample
+     * cannot trigger the 4x polyphase FIR (`hot == 0 && tileMaxAbs <= tpMax * SAFE_INV_L1`)
+     * skips the per-sample scan completely while still updating samplePeak and the 11-sample tail.
+     * This is mathematically bit-identical to scanning every sample.
+     */
+    fun processChannel(ch: Int, samples: DoubleArray, numFrames: Int, tileMaxAbs: Double = -1.0) {
         if (numFrames <= 0) return
 
         val hist = tail[ch]
-        val sc = boundaryScratch[ch]
         var hot = hotCountdown[ch]
         var tpMax = truePeakLin[ch]
         var spMax = samplePeakLin[ch]
         var thresh = tpMax * SAFE_INV_L1
 
+        // Fast tile-level skip: no sample in this tile can exceed thresh and no FIR tail is pending
+        if (tileMaxAbs >= 0.0 && hot == 0 && tileMaxAbs <= thresh) {
+            if (tileMaxAbs > spMax) samplePeakLin[ch] = tileMaxAbs
+            if (numFrames >= HISTORY_LEN) {
+                samples.copyInto(hist, destinationOffset = 0, startIndex = numFrames - HISTORY_LEN, endIndex = numFrames)
+            } else {
+                hist.copyInto(hist, destinationOffset = 0, startIndex = numFrames, endIndex = HISTORY_LEN)
+                samples.copyInto(hist, destinationOffset = HISTORY_LEN - numFrames, startIndex = 0, endIndex = numFrames)
+            }
+            return
+        }
+
+        val sc = boundaryScratch[ch]
         val headLen = if (numFrames < HISTORY_LEN) numFrames else HISTORY_LEN
 
         // Copy tail (11) + head (up to 11) into contiguous scratch

@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.log10
 import kotlin.math.min
@@ -74,9 +75,9 @@ class LufsAnalyzer(
     private val f2a1: Double
     private val f2a2: Double
 
-    // Per-channel biquad states: [x1, x2, y1, y2]
-    private val f1State = Array(channelCount) { DoubleArray(4) }
-    private val f2State = Array(channelCount) { DoubleArray(4) }
+    // Per-channel Direct Form II Transposed biquad states: [z1, z2]
+    private val f1State = Array(channelCount) { DoubleArray(2) }
+    private val f2State = Array(channelCount) { DoubleArray(2) }
 
     private val weights: DoubleArray
 
@@ -148,17 +149,24 @@ class LufsAnalyzer(
      * Processes interleaved normalized float samples in [-1f, 1f].
      * Uses L1-cache tiling and fused single-pass K-weighting + power accumulation.
      */
-    suspend fun processSamples(interleavedSamples: FloatArray) = coroutineScope {
+    suspend fun processSamples(
+        interleavedSamples: FloatArray,
+        sampleCount: Int = interleavedSamples.size
+    ) = coroutineScope {
+        if (sampleCount <= 0) return@coroutineScope
+
         val source: FloatArray
+        val totalFloats: Int
         if (leftoverFloats.isNotEmpty()) {
-            source = FloatArray(leftoverFloats.size + interleavedSamples.size)
+            totalFloats = leftoverFloats.size + sampleCount
+            source = FloatArray(totalFloats)
             leftoverFloats.copyInto(source)
-            interleavedSamples.copyInto(source, leftoverFloats.size)
+            interleavedSamples.copyInto(source, leftoverFloats.size, 0, sampleCount)
         } else {
             source = interleavedSamples
+            totalFloats = sampleCount
         }
 
-        val totalFloats = source.size
         val completeFrames = totalFloats / channelCount
         val usedFloats = completeFrames * channelCount
 
@@ -233,86 +241,47 @@ class LufsAnalyzer(
     // ── Per-Channel L1-Tiled Fused DSP Core ───────────────────────────────────
 
     private fun processChannelFloats(ch: Int, source: FloatArray, completeFrames: Int) {
-        val tile = tileBufs[ch]
-        val stride = channelCount
-        var frameOffset = 0
-
-        while (frameOffset < completeFrames) {
-            val tileLen = min(TILE_FRAMES, completeFrames - frameOffset)
-            if (stride == 1) {
-                var i = 0
-                while (i < tileLen) {
-                    tile[i] = source[frameOffset + i].toDouble()
-                    i++
-                }
-            } else {
-                var srcIdx = frameOffset * stride + ch
-                var i = 0
-                while (i < tileLen) {
-                    tile[i] = source[srcIdx].toDouble()
-                    srcIdx += stride
-                    i++
-                }
-            }
-
-            processChannelTile(ch, tile, tileLen)
-            frameOffset += tileLen
-        }
-    }
-
-    private fun processChannelPcm16(ch: Int, source: ShortArray, completeFrames: Int) {
-        val tile = tileBufs[ch]
-        val stride = channelCount
-        val scale = INV_32768
-        var frameOffset = 0
-
-        while (frameOffset < completeFrames) {
-            val tileLen = min(TILE_FRAMES, completeFrames - frameOffset)
-            if (stride == 1) {
-                var i = 0
-                while (i < tileLen) {
-                    tile[i] = source[frameOffset + i].toDouble() * scale
-                    i++
-                }
-            } else {
-                var srcIdx = frameOffset * stride + ch
-                var i = 0
-                while (i < tileLen) {
-                    tile[i] = source[srcIdx].toDouble() * scale
-                    srcIdx += stride
-                    i++
-                }
-            }
-
-            processChannelTile(ch, tile, tileLen)
-            frameOffset += tileLen
-        }
-    }
-
-    private fun processChannelTile(ch: Int, tile: DoubleArray, tileLen: Int) {
-        // 1. True Peak + Sample Peak while tile is hot in L1 cache
-        truePeakDetector.processChannel(ch, tile, tileLen)
-
-        // 2. Fused K-weighting (Filter 1 + Filter 2) + 400ms block power accumulation
         if (useSubBlockAccum) {
-            processFusedSubBlocks(ch, tile, tileLen)
-        } else {
+            processChannelFloatsFused(ch, source, completeFrames)
+            return
+        }
+
+        val tile = tileBufs[ch]
+        val stride = channelCount
+        var frameOffset = 0
+
+        while (frameOffset < completeFrames) {
+            val tileLen = min(TILE_FRAMES, completeFrames - frameOffset)
+            var tileMaxAbs = 0.0
+            var srcIdx = frameOffset * stride + ch
+            var i = 0
+            while (i < tileLen) {
+                val v = source[srcIdx].toDouble()
+                tile[i] = v
+                val a = abs(v)
+                if (a > tileMaxAbs) tileMaxAbs = a
+                srcIdx += stride
+                i++
+            }
+
+            truePeakDetector.processChannel(ch, tile, tileLen, tileMaxAbs)
             processFusedFallback(ch, tile, tileLen)
+            frameOffset += tileLen
         }
     }
 
     /**
-     * Single-pass fused biquad1 -> biquad2 -> 100ms sub-block sum-of-squares.
-     * Each sample is squared once instead of 4 times, with zero intermediate arrays.
+     * Single-pass fused deinterleave -> tileMaxAbs -> DF2T K-weighting -> 100ms sub-block sumSq,
+     * followed by tile-level skipped TruePeak detection. Reads source once with zero second tile pass.
      */
-    private fun processFusedSubBlocks(ch: Int, tile: DoubleArray, tileLen: Int) {
-        val st1 = f1State[ch]
-        var x1_1 = st1[0]; var x1_2 = st1[1]
-        var y1_1 = st1[2]; var y1_2 = st1[3]
+    private fun processChannelFloatsFused(ch: Int, source: FloatArray, completeFrames: Int) {
+        val tile = tileBufs[ch]
+        val stride = channelCount
 
+        val st1 = f1State[ch]
+        var z1_1 = st1[0]; var z1_2 = st1[1]
         val st2 = f2State[ch]
-        var x2_1 = st2[0]; var x2_2 = st2[1]
-        var y2_1 = st2[2]; var y2_2 = st2[3]
+        var z2_1 = st2[0]; var z2_2 = st2[1]
 
         val b1_0 = f1b0; val b1_1 = f1b1; val b1_2 = f1b2
         val a1_1 = f1a1; val a1_2 = f1a2
@@ -327,36 +296,154 @@ class LufsAnalyzer(
         val invBlock = invBlockSize
         val chPowers = channelPowers400ms[ch]
 
-        var i = 0
-        while (i < tileLen) {
-            val segLen = min(tileLen - i, step - curCnt)
-            val end = i + segLen
-            while (i < end) {
-                val xn = tile[i]
-                val y1 = b1_0 * xn + b1_1 * x1_1 + b1_2 * x1_2 - a1_1 * y1_1 - a1_2 * y1_2
-                x1_2 = x1_1; x1_1 = xn; y1_2 = y1_1; y1_1 = y1
+        var frameOffset = 0
+        var srcIdx = ch
+        while (frameOffset < completeFrames) {
+            val tileLen = min(TILE_FRAMES, completeFrames - frameOffset)
+            var tileMaxAbs = 0.0
+            var i = 0
+            while (i < tileLen) {
+                val segLen = min(tileLen - i, step - curCnt)
+                val end = i + segLen
+                while (i < end) {
+                    val xn = source[srcIdx].toDouble()
+                    srcIdx += stride
+                    tile[i] = xn
+                    val a = abs(xn)
+                    if (a > tileMaxAbs) tileMaxAbs = a
 
-                val y2 = b2_0 * y1 + b2_1 * x2_1 + b2_2 * x2_2 - a2_1 * y2_1 - a2_2 * y2_2
-                x2_2 = x2_1; x2_1 = y1; y2_2 = y2_1; y2_1 = y2
+                    val y1 = b1_0 * xn + z1_1
+                    z1_1 = b1_1 * xn - a1_1 * y1 + z1_2
+                    z1_2 = b1_2 * xn - a1_2 * y1
 
-                curSum += y2 * y2
-                i++
-            }
-            curCnt += segLen
-            if (curCnt == step) {
-                ring[completed and 3] = curSum
-                completed++
-                curSum = 0.0
-                curCnt = 0
-                if (completed >= 4) {
-                    val blockSum = ring[0] + ring[1] + ring[2] + ring[3]
-                    chPowers.add(blockSum * invBlock)
+                    val y2 = b2_0 * y1 + z2_1
+                    z2_1 = b2_1 * y1 - a2_1 * y2 + z2_2
+                    z2_2 = b2_2 * y1 - a2_2 * y2
+
+                    curSum += y2 * y2
+                    i++
+                }
+                curCnt += segLen
+                if (curCnt == step) {
+                    ring[completed and 3] = curSum
+                    completed++
+                    curSum = 0.0
+                    curCnt = 0
+                    if (completed >= 4) {
+                        chPowers.add((ring[0] + ring[1] + ring[2] + ring[3]) * invBlock)
+                    }
                 }
             }
+            truePeakDetector.processChannel(ch, tile, tileLen, tileMaxAbs)
+            frameOffset += tileLen
         }
 
-        st1[0] = x1_1; st1[1] = x1_2; st1[2] = y1_1; st1[3] = y1_2
-        st2[0] = x2_1; st2[1] = x2_2; st2[2] = y2_1; st2[3] = y2_2
+        st1[0] = z1_1; st1[1] = z1_2
+        st2[0] = z2_1; st2[1] = z2_2
+        subBlockCompleted[ch] = completed
+        curSubSumSq[ch] = curSum
+        curSubCount[ch] = curCnt
+    }
+
+    private fun processChannelPcm16(ch: Int, source: ShortArray, completeFrames: Int) {
+        if (useSubBlockAccum) {
+            processChannelPcm16Fused(ch, source, completeFrames)
+            return
+        }
+
+        val tile = tileBufs[ch]
+        val stride = channelCount
+        val scale = INV_32768
+        var frameOffset = 0
+
+        while (frameOffset < completeFrames) {
+            val tileLen = min(TILE_FRAMES, completeFrames - frameOffset)
+            var tileMaxInt = 0
+            var srcIdx = frameOffset * stride + ch
+            var i = 0
+            while (i < tileLen) {
+                val s = source[srcIdx].toInt()
+                tile[i] = s.toDouble() * scale
+                val a = if (s < 0) -s else s
+                if (a > tileMaxInt) tileMaxInt = a
+                srcIdx += stride
+                i++
+            }
+
+            truePeakDetector.processChannel(ch, tile, tileLen, tileMaxInt.toDouble() * scale)
+            processFusedFallback(ch, tile, tileLen)
+            frameOffset += tileLen
+        }
+    }
+
+    private fun processChannelPcm16Fused(ch: Int, source: ShortArray, completeFrames: Int) {
+        val tile = tileBufs[ch]
+        val stride = channelCount
+        val scale = INV_32768
+
+        val st1 = f1State[ch]
+        var z1_1 = st1[0]; var z1_2 = st1[1]
+        val st2 = f2State[ch]
+        var z2_1 = st2[0]; var z2_2 = st2[1]
+
+        val b1_0 = f1b0; val b1_1 = f1b1; val b1_2 = f1b2
+        val a1_1 = f1a1; val a1_2 = f1a2
+        val b2_0 = f2b0; val b2_1 = f2b1; val b2_2 = f2b2
+        val a2_1 = f2a1; val a2_2 = f2a2
+
+        val ring = subBlockRings[ch]
+        var completed = subBlockCompleted[ch]
+        var curSum = curSubSumSq[ch]
+        var curCnt = curSubCount[ch]
+        val step = stepSize
+        val invBlock = invBlockSize
+        val chPowers = channelPowers400ms[ch]
+
+        var frameOffset = 0
+        var srcIdx = ch
+        while (frameOffset < completeFrames) {
+            val tileLen = min(TILE_FRAMES, completeFrames - frameOffset)
+            var tileMaxInt = 0
+            var i = 0
+            while (i < tileLen) {
+                val segLen = min(tileLen - i, step - curCnt)
+                val end = i + segLen
+                while (i < end) {
+                    val s = source[srcIdx].toInt()
+                    srcIdx += stride
+                    val a = if (s < 0) -s else s
+                    if (a > tileMaxInt) tileMaxInt = a
+                    val xn = s.toDouble() * scale
+                    tile[i] = xn
+
+                    val y1 = b1_0 * xn + z1_1
+                    z1_1 = b1_1 * xn - a1_1 * y1 + z1_2
+                    z1_2 = b1_2 * xn - a1_2 * y1
+
+                    val y2 = b2_0 * y1 + z2_1
+                    z2_1 = b2_1 * y1 - a2_1 * y2 + z2_2
+                    z2_2 = b2_2 * y1 - a2_2 * y2
+
+                    curSum += y2 * y2
+                    i++
+                }
+                curCnt += segLen
+                if (curCnt == step) {
+                    ring[completed and 3] = curSum
+                    completed++
+                    curSum = 0.0
+                    curCnt = 0
+                    if (completed >= 4) {
+                        chPowers.add((ring[0] + ring[1] + ring[2] + ring[3]) * invBlock)
+                    }
+                }
+            }
+            truePeakDetector.processChannel(ch, tile, tileLen, tileMaxInt.toDouble() * scale)
+            frameOffset += tileLen
+        }
+
+        st1[0] = z1_1; st1[1] = z1_2
+        st2[0] = z2_1; st2[1] = z2_2
         subBlockCompleted[ch] = completed
         curSubSumSq[ch] = curSum
         curSubCount[ch] = curCnt
@@ -367,12 +454,10 @@ class LufsAnalyzer(
      */
     private fun processFusedFallback(ch: Int, tile: DoubleArray, tileLen: Int) {
         val st1 = f1State[ch]
-        var x1_1 = st1[0]; var x1_2 = st1[1]
-        var y1_1 = st1[2]; var y1_2 = st1[3]
+        var z1_1 = st1[0]; var z1_2 = st1[1]
 
         val st2 = f2State[ch]
-        var x2_1 = st2[0]; var x2_2 = st2[1]
-        var y2_1 = st2[2]; var y2_2 = st2[3]
+        var z2_1 = st2[0]; var z2_2 = st2[1]
 
         val b1_0 = f1b0; val b1_1 = f1b1; val b1_2 = f1b2
         val a1_1 = f1a1; val a1_2 = f1a2
@@ -385,18 +470,20 @@ class LufsAnalyzer(
         var i = 0
         while (i < tileLen) {
             val xn = tile[i]
-            val y1 = b1_0 * xn + b1_1 * x1_1 + b1_2 * x1_2 - a1_1 * y1_1 - a1_2 * y1_2
-            x1_2 = x1_1; x1_1 = xn; y1_2 = y1_1; y1_1 = y1
+            val y1 = b1_0 * xn + z1_1
+            z1_1 = b1_1 * xn - a1_1 * y1 + z1_2
+            z1_2 = b1_2 * xn - a1_2 * y1
 
-            val y2 = b2_0 * y1 + b2_1 * x2_1 + b2_2 * x2_2 - a2_1 * y2_1 - a2_2 * y2_2
-            x2_2 = x2_1; x2_1 = y1; y2_2 = y2_1; y2_1 = y2
+            val y2 = b2_0 * y1 + z2_1
+            z2_1 = b2_1 * y1 - a2_1 * y2 + z2_2
+            z2_2 = b2_2 * y1 - a2_2 * y2
 
             ov[ovLen + i] = y2
             i++
         }
 
-        st1[0] = x1_1; st1[1] = x1_2; st1[2] = y1_1; st1[3] = y1_2
-        st2[0] = x2_1; st2[1] = x2_2; st2[2] = y2_1; st2[3] = y2_2
+        st1[0] = z1_1; st1[1] = z1_2
+        st2[0] = z2_1; st2[1] = z2_2
 
         val totalLen = ovLen + tileLen
         val chPowers = channelPowers400ms[ch]

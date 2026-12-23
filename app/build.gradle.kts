@@ -18,6 +18,33 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val ffmpegRoot = file("src/main/cpp/third_party/ffmpeg")
+        val builtAbis = ffmpegRoot.listFiles()
+            ?.filter { it.isDirectory && file("${it.absolutePath}/lib/libavformat.a").exists() }
+            ?.map { it.name }
+            .orEmpty()
+            .ifEmpty { listOf("arm64-v8a") }
+        ndk {
+            abiFilters += builtAbis
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    System.getenv("ANDROID_NDK_ROOT")?.takeIf { it.isNotBlank() && file(it).isDirectory }?.let {
+        ndkPath = it
+        ndkVersion = file(it).name
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {

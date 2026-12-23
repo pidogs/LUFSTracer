@@ -241,7 +241,7 @@ fun DecoderActiveScreen(
                         Text("Layout: ${info.channelLayout}")
                         Text("Duration: ${"%.2f".format(info.durationSeconds)}s")
                         if (info.processingTimeMs > 0) {
-                            Text("Processing Time: ${"%.2f".format(info.processingTimeMs / 1000.0)}s (${info.processingTimeMs} ms)")
+                            Text("Processing Time: ${"%.2f".format(info.processingTimeMs / 1000.0)}s")
                         }
                         val versionLabel = when {
                             !analyzedAppVersionName.isNullOrBlank() ->

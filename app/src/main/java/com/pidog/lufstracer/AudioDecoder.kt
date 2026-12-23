@@ -3,6 +3,7 @@ package com.pidog.lufstracer
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -292,7 +293,7 @@ class AudioDecoder(private val context: Context) {
         onCalculatingMetrics: () -> Unit = {},
         onProgress: (Float) -> Unit = {}
     ): Result<DecodedAudioInfo> = withContext(Dispatchers.IO) {
-        // Fast path: direct streaming for standard 16-bit PCM WAV (skips MediaCodec Binder IPC)
+        // Fast path 1: direct streaming for standard 16-bit PCM WAV (skips codec overhead)
         try {
             val wavResult = tryDecodeWavPcm16(uri, analyzeAllChannels, onCalculatingMetrics, onProgress)
             if (wavResult != null) return@withContext Result.success(wavResult)
@@ -300,7 +301,20 @@ class AudioDecoder(private val context: Context) {
             Log.d(TAG, "WAV decode cancelled")
             throw e
         } catch (e: Exception) {
-            Log.d(TAG, "WAV fast path unavailable, falling back to MediaCodec: ${e.message}")
+            Log.d(TAG, "WAV fast path unavailable, trying FFmpeg: ${e.message}")
+        }
+
+        // Fast path 2: in-process native FFmpeg decoder (M4A/AAC, MP3, FLAC, OGG/WebM/Opus, 24/32-bit WAV, etc.)
+        if (NativeAudioDecoder.isAvailable) {
+            try {
+                val nativeResult = tryDecodeWithFfmpeg(uri, analyzeAllChannels, onCalculatingMetrics, onProgress)
+                if (nativeResult != null) return@withContext Result.success(nativeResult)
+            } catch (e: CancellationException) {
+                Log.d(TAG, "FFmpeg decode cancelled")
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "FFmpeg decode failed, falling back to MediaCodec: ${e.message}")
+            }
         }
 
         decodeWithMediaCodec(uri, analyzeAllChannels, onCalculatingMetrics, onProgress)
@@ -427,6 +441,132 @@ class AudioDecoder(private val context: Context) {
         }
     }
 
+    private suspend fun tryDecodeWithFfmpeg(
+        uri: Uri,
+        analyzeAllChannels: Boolean,
+        onCalculatingMetrics: () -> Unit,
+        onProgress: (Float) -> Unit
+    ): DecodedAudioInfo? = withContext(Dispatchers.IO) {
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@withContext null
+        val session = pfd.use { descriptor ->
+            val fileSize = descriptor.statSize.takeIf { it > 0L } ?: -1L
+            NativeAudioDecoder.open(descriptor.fd, fileSize)
+        } ?: return@withContext null
+
+        session.use { decoder ->
+            val streamInfo = decoder.info
+            val sampleRate = streamInfo.sampleRate
+            val channelCount = streamInfo.channelCount
+            val channelList = AudioChannelMapper.getChannelsFromMask(streamInfo.channelMask, channelCount)
+            val layoutName = formatLayoutName(channelCount, channelList)
+
+            val analyzer = LufsAnalyzer(sampleRate, channelCount, channelList, analyzeAllChannels)
+
+            // Fixed-memory recycling pool (4 x 1 MB floats = 4 MB) to avoid GC churn
+            val freeBuffers = Channel<FloatArray>(POOL_SIZE)
+            repeat(POOL_SIZE) { freeBuffers.trySend(FloatArray(PCM_CHUNK_SAMPLES)) }
+            val filledBuffers = Channel<PcmChunk>(POOL_SIZE)
+
+            val startNs = System.nanoTime()
+            var nativeDecodeNs = 0L
+            var analyzerTimeNs = 0L
+            val expectedTotalFrames = if (streamInfo.durationUs > 0L) {
+                (streamInfo.durationUs.toDouble() / 1_000_000.0) * sampleRate.toDouble()
+            } else {
+                0.0
+            }
+
+            val analyzerJob = launch(Dispatchers.Default) {
+                var analyzedFrames = 0L
+                var lastProgressNs = System.nanoTime()
+                try {
+                    for (chunk in filledBuffers) {
+                        ensureActive()
+                        val t0 = System.nanoTime()
+                        chunk.floatData?.let { buf ->
+                            analyzer.processSamples(buf, chunk.count)
+                            freeBuffers.trySend(buf)
+                        }
+                        analyzerTimeNs += System.nanoTime() - t0
+                        analyzedFrames += (chunk.count / channelCount).toLong()
+
+                        val nowNs = System.nanoTime()
+                        if (nowNs - lastProgressNs >= PROGRESS_INTERVAL_NS) {
+                            val progressVal = when {
+                                chunk.progressHint >= 0f -> chunk.progressHint
+                                expectedTotalFrames > 0.0 ->
+                                    (analyzedFrames.toDouble() / expectedTotalFrames).toFloat().coerceIn(0f, 0.999f)
+                                else -> -1f
+                            }
+                            if (progressVal >= 0f) {
+                                onProgress(progressVal)
+                                lastProgressNs = nowNs
+                            }
+                        }
+                    }
+                } finally {
+                    freeBuffers.close()
+                }
+            }
+
+            var totalSamples = 0L
+            try {
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val floatBuf = freeBuffers.receive()
+                    val t0 = System.nanoTime()
+                    val readCount = decoder.readFloats(floatBuf, floatBuf.size)
+                    nativeDecodeNs += System.nanoTime() - t0
+
+                    if (readCount <= 0) {
+                        freeBuffers.trySend(floatBuf)
+                        break
+                    }
+                    totalSamples += readCount
+                    val hint = decoder.getProgress()
+                    filledBuffers.send(PcmChunk(null, floatBuf, readCount, hint))
+                }
+
+                filledBuffers.close()
+                analyzerJob.join()
+            } catch (e: Throwable) {
+                filledBuffers.close()
+                analyzerJob.cancel()
+                throw e
+            }
+
+            if (totalSamples == 0L) return@withContext null
+
+            onProgress(1.0f)
+            onCalculatingMetrics()
+            val metrics = analyzer.calculateMetrics()
+            val totalFrames = totalSamples / channelCount
+            val durationSeconds = totalFrames.toDouble() / sampleRate.toDouble()
+            val durationUs = (durationSeconds * 1_000_000.0).toLong()
+            val totalPcmBytes = totalSamples * 4L // 32-bit float PCM decoded stream
+            metrics.duration = durationSeconds
+
+            val totalMs = (System.nanoTime() - startNs) / 1_000_000L
+            Log.d(
+                TAG,
+                "FFmpeg (${streamInfo.codecLabel}) done: total=${totalMs}ms, " +
+                    "nativeDecode=${nativeDecodeNs / 1_000_000L}ms, dsp=${analyzerTimeNs / 1_000_000L}ms, " +
+                    "frames=$totalFrames"
+            )
+
+            DecodedAudioInfo(
+                sampleRate = sampleRate,
+                channelCount = channelCount,
+                channelLayout = layoutName,
+                channelList = channelList,
+                durationUs = durationUs,
+                totalPcmBytes = totalPcmBytes,
+                durationSeconds = durationSeconds,
+                lufsMetrics = metrics
+            )
+        }
+    }
+
     private suspend fun decodeWithMediaCodec(
         uri: Uri,
         analyzeAllChannels: Boolean,
@@ -537,10 +677,10 @@ class AudioDecoder(private val context: Context) {
             }
 
             var totalPcmBytes = 0L
+            var codecName = mime
             try {
-                codec = MediaCodec.createDecoderByType(mime)
-                codec.configure(format, null, null, 0)
-                codec.start()
+                codec = createAndStartDecoder(mime, format)
+                codecName = codec.name
 
                 val bufferInfo = MediaCodec.BufferInfo()
                 var inputEos = false
@@ -669,7 +809,7 @@ class AudioDecoder(private val context: Context) {
             metrics.duration = durationUs / 1_000_000.0
 
             val totalMs = (System.nanoTime() - startNs) / 1_000_000L
-            Log.d(TAG, "MediaCodec ($mime) done: total=${totalMs}ms, dsp=${analyzerTimeNs / 1_000_000L}ms, bytes=$totalPcmBytes")
+            Log.d(TAG, "MediaCodec ($codecName / $mime) done: total=${totalMs}ms, dsp=${analyzerTimeNs / 1_000_000L}ms, bytes=$totalPcmBytes")
 
             Result.success(
                 DecodedAudioInfo(
@@ -694,6 +834,47 @@ class AudioDecoder(private val context: Context) {
             try { codec?.stop(); codec?.release() } catch (_: Exception) { }
             try { extractor?.release() } catch (_: Exception) { }
             try { dataSource?.close() } catch (_: Exception) { }
+        }
+    }
+
+    /**
+     * Prefers an in-process Codec2 decoder (e.g. `c2.android.inproc.aac.decoder`) when the
+     * device exposes one for [mime], avoiding cross-process Binder IPC to `media.swcodec`.
+     * Falls back cleanly to the platform default decoder if unavailable or if configuration fails.
+     */
+    private fun createAndStartDecoder(mime: String, format: MediaFormat): MediaCodec {
+        val inProcName = findInProcessDecoderName(mime)
+        if (inProcName != null) {
+            var candidate: MediaCodec? = null
+            try {
+                candidate = MediaCodec.createByCodecName(inProcName)
+                candidate.configure(format, null, null, 0)
+                candidate.start()
+                Log.d(TAG, "Using in-process decoder: $inProcName for $mime")
+                return candidate
+            } catch (e: Exception) {
+                Log.w(TAG, "In-process decoder $inProcName failed for $mime, falling back to default: ${e.message}")
+                try { candidate?.release() } catch (_: Exception) { }
+            }
+        }
+
+        val fallback = MediaCodec.createDecoderByType(mime)
+        fallback.configure(format, null, null, 0)
+        fallback.start()
+        return fallback
+    }
+
+    private fun findInProcessDecoderName(mime: String): String? {
+        return try {
+            val codecInfos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+            codecInfos.firstOrNull { info ->
+                !info.isEncoder &&
+                    info.name.contains(".inproc.", ignoreCase = true) &&
+                    info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            }?.name
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to query MediaCodecList for in-process decoder: ${e.message}")
+            null
         }
     }
 

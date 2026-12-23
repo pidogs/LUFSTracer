@@ -33,3 +33,6 @@ google-services.json
 # Android Profiling
 *.hprof
 .audio
+
+# Prebuilt native FFmpeg artifacts (reproducible via scripts/buildFfmpegAndroid.sh)
+app/src/main/cpp/third_party/ffmpeg/

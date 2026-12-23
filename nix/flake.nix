@@ -35,10 +35,11 @@
             cmdLineToolsVersion = "latest";
             buildToolsVersions = [ androidBuildToolsVersion ];
             platformVersions = [ androidPlatformVersion ];
+            cmakeVersions = [ "3.22.1" ];
             includeEmulator = false;
             includeSystemImages = false;
             includeSources = false;
-            includeNDK = false;
+            includeNDK = true;
             includeExtras = [ ];
           };
 
@@ -54,14 +55,32 @@
               androidSdk
               jdk
               pkgs.android-tools
+              pkgs.gnumake
+              pkgs.pkg-config
+              pkgs.perl
+              pkgs.cmake
+              pkgs.ninja
+              pkgs.nasm
             ];
 
             JAVA_HOME = "${jdk.home}";
             ANDROID_HOME = "${androidSdk}/libexec/android-sdk";
             ANDROID_SDK_ROOT = "${androidSdk}/libexec/android-sdk";
+            FFMPEG_SRC = "${pkgs.ffmpeg_7.src}";
 
             shellHook = ''
               export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+
+              ndk_dir="$(ls -1d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+              if [ -n "$ndk_dir" ]; then
+                export ANDROID_NDK_ROOT="$ndk_dir"
+                export ANDROID_NDK_HOME="$ndk_dir"
+              fi
+
+              cmake_bin_dir="$(ls -1d "$ANDROID_HOME"/cmake/*/bin 2>/dev/null | sort -V | tail -n 1)"
+              if [ -n "$cmake_bin_dir" ]; then
+                export PATH="$cmake_bin_dir:$PATH"
+              fi
 
               # Point Gradle to the Nix-packaged aapt2 so it does not fail trying to run
               # a dynamically linked Maven binary on NixOS.
@@ -88,6 +107,7 @@
               echo "LUFSTracer Android dev shell ready"
               echo "  JAVA_HOME:    $JAVA_HOME"
               echo "  ANDROID_HOME: $ANDROID_HOME"
+              [ -n "$ndk_dir" ] && echo "  NDK:          $ndk_dir"
               [ -n "$aapt2_bin" ] && echo "  aapt2:        $aapt2_bin"
             '';
           };
