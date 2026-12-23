@@ -98,7 +98,24 @@ class AnalysisVersionTest {
     }
 
     @Test
-    fun historyEntry_isOutdatedWhenEitherEntryOrMetricsIsOlder() {
+    fun timelineBlobEncoding_roundTripsExactFloatValues() {
+        assertNull(encodeTimelineBlob(FloatArray(0)))
+        assertNull(decodeTimelineBlob(null))
+        assertNull(decodeTimelineBlob(ByteArray(3)))
+
+        val original = FloatArray(50_000) { i -> -70f + (i % 700) * 0.1f }
+        val encoded = encodeTimelineBlob(original)!!
+        assertEquals(original.size * 4, encoded.size)
+
+        val decoded = decodeTimelineBlob(encoded)!!
+        assertEquals(original.size, decoded.size)
+        for (i in original.indices) {
+            assertEquals(original[i], decoded[i], 0.0f)
+        }
+    }
+
+    @Test
+    fun decodedAudioInfo_isOutdatedWhenEitherInfoOrMetricsIsOlder() {
         val currentMetrics = LufsMetrics(
             integrated = -16.0,
             truePeak = -1.0,
@@ -118,20 +135,25 @@ class AnalysisVersionTest {
             appVersionName = "1.0"
         )
 
-        val upToDateEntry = HistoryEntry(
-            fileName = "track.wav",
-            fileUri = "content://track.wav",
-            metrics = currentMetrics,
+        val upToDateInfo = DecodedAudioInfo(
+            sampleRate = 48000,
+            channelCount = 2,
+            channelLayout = "Stereo",
+            channelList = emptyList(),
+            durationUs = 30_000_000L,
+            totalPcmBytes = 1024L,
+            durationSeconds = 30.0,
+            lufsMetrics = currentMetrics,
             analysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION,
             appVersionCode = 1,
             appVersionName = "1.0"
         )
-        assertFalse(upToDateEntry.isOutdated)
+        assertFalse(upToDateInfo.isOutdated)
 
-        val outdatedEntry = upToDateEntry.copy(analysisDataVersion = 0)
-        assertTrue(outdatedEntry.isOutdated)
+        val outdatedInfo = upToDateInfo.copy(analysisDataVersion = 0)
+        assertTrue(outdatedInfo.isOutdated)
 
-        val outdatedMetricsEntry = upToDateEntry.copy(metrics = currentMetrics.copy(analysisDataVersion = 0))
-        assertTrue(outdatedMetricsEntry.isOutdated)
+        val outdatedMetricsInfo = upToDateInfo.copy(lufsMetrics = currentMetrics.copy(analysisDataVersion = 0))
+        assertTrue(outdatedMetricsInfo.isOutdated)
     }
 }

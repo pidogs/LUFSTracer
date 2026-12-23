@@ -25,11 +25,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class AudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val decoder = AudioDecoder(application)
-    private val historyManager = HistoryManager(application)
     private val dbHelper = AudioDatabaseHelper(application)
 
     var isDbPaused by mutableStateOf(false)
@@ -81,7 +81,7 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
     var hasStarted by mutableStateOf(false)
         private set
 
-    var recentHistory by mutableStateOf<List<HistoryEntry>>(emptyList())
+    var recentHistory by mutableStateOf<List<FileHistoryEntry>>(emptyList())
         private set
 
     private var decodingJob: Job? = null
@@ -92,7 +92,7 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         createNotificationChannel()
-        loadHistory()
+        loadHistory(cleanupLegacyFile = true)
     }
 
     private fun createNotificationChannel() {
@@ -110,8 +110,16 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadHistory() {
-        recentHistory = historyManager.loadHistory()
+    fun loadHistory(cleanupLegacyFile: Boolean = false) {
+        viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) {
+                if (cleanupLegacyFile) {
+                    dbHelper.deleteLegacyHistoryFile()
+                }
+                dbHelper.getRecentHistory()
+            }
+            recentHistory = entries
+        }
     }
 
     fun togglePauseDb() {
@@ -121,9 +129,10 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearDatabase() {
-        dbHelper.clearAll()
-        historyManager.clearHistory()
         recentHistory = emptyList()
+        viewModelScope.launch(Dispatchers.IO) {
+            dbHelper.clearAll()
+        }
     }
 
     fun cancelDecoding() {
@@ -156,39 +165,24 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectHistoryItem(id: String) {
-        val entry = recentHistory.find { it.id == id } ?: return
-        val cachedInfo = dbHelper.getCachedResultByUri(entry.fileUri)
-        fileName = entry.fileName
-        currentFileUri = entry.fileUri
+        viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) {
+                dbHelper.getCachedEntry(id)
+            } ?: return@launch
 
-        val cachedMetrics = cachedInfo?.lufsMetrics
-        val useCachedMetrics = cachedMetrics != null && (
-            (!cachedInfo.isOutdated && entry.isOutdated) ||
-                (entry.metrics.shortTermTimeline.isEmpty() && cachedMetrics.shortTermTimeline.isNotEmpty())
-            )
-        val resolvedMetrics = if (useCachedMetrics) cachedMetrics!! else entry.metrics
-
-        metrics = resolvedMetrics
-        audioInfo = cachedInfo
-        isCurrentResultOutdated = resolvedMetrics.isOutdated || (cachedInfo != null && cachedInfo.isOutdated)
-        currentAppVersionName = resolvedMetrics.appVersionName ?: cachedInfo?.appVersionName ?: entry.appVersionName
-        currentAnalysisDataVersion = resolvedMetrics.analysisDataVersion
-        statusText = "Analysis complete!"
-        hasStarted = true
-        isDecoding = false
-        isProcessingPhase = false
-
-        if (useCachedMetrics && !dbPausedFlag && !cachedInfo!!.isOutdated) {
-            historyManager.saveEntry(
-                fileName = entry.fileName,
-                fileUri = entry.fileUri,
-                metrics = resolvedMetrics,
-                processingTimeMs = cachedInfo.processingTimeMs,
-                analysisDataVersion = cachedInfo.analysisDataVersion,
-                appVersionCode = cachedInfo.appVersionCode,
-                appVersionName = cachedInfo.appVersionName
-            )
-            loadHistory()
+            val info = cached.info
+            val resolvedMetrics = info.lufsMetrics
+            fileName = cached.fileName
+            currentFileUri = cached.fileUri
+            metrics = resolvedMetrics
+            audioInfo = info
+            isCurrentResultOutdated = info.isOutdated || (resolvedMetrics?.isOutdated == true)
+            currentAppVersionName = resolvedMetrics?.appVersionName ?: info.appVersionName
+            currentAnalysisDataVersion = resolvedMetrics?.analysisDataVersion ?: info.analysisDataVersion
+            statusText = "Analysis complete!"
+            hasStarted = true
+            isDecoding = false
+            isProcessingPhase = false
         }
     }
 
@@ -200,7 +194,8 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
     fun startDecoding(uri: Uri, forceReanalyze: Boolean = false) {
         val app = getApplication<Application>()
         saveLastSelectedUri(app, uri)
-        fileName = getFileNameFromUri(app, uri)
+        val pickedFileName = getFileNameFromUri(app, uri)
+        fileName = pickedFileName
         currentFileUri = uri.toString()
 
         try {
@@ -210,35 +205,8 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
             // Ignore if provider doesn't support persistable permissions
         }
 
-        val precomputedFileHash = if (!dbPausedFlag) compute100kHash(app, uri) else null
-        if (!forceReanalyze && precomputedFileHash != null) {
-            val cachedInfo = dbHelper.getCachedResult(precomputedFileHash)
-            if (cachedInfo != null && !cachedInfo.isOutdated) {
-                audioInfo = cachedInfo
-                metrics = cachedInfo.lufsMetrics
-                isCurrentResultOutdated = false
-                currentAppVersionName = cachedInfo.appVersionName ?: cachedInfo.lufsMetrics?.appVersionName
-                currentAnalysisDataVersion = cachedInfo.analysisDataVersion
-                statusText = "Analysis complete!"
-                hasStarted = true
-                isDecoding = false
-                isProcessingPhase = false
-                progress = 1f
-                cachedInfo.lufsMetrics?.let { m ->
-                    historyManager.saveEntry(
-                        fileName = fileName,
-                        fileUri = uri.toString(),
-                        metrics = m,
-                        processingTimeMs = cachedInfo.processingTimeMs,
-                        analysisDataVersion = cachedInfo.analysisDataVersion,
-                        appVersionCode = cachedInfo.appVersionCode,
-                        appVersionName = cachedInfo.appVersionName
-                    )
-                    loadHistory()
-                }
-                return
-            }
-        }
+        timerJob?.cancel()
+        decodingJob?.cancel()
 
         hasStarted = true
         isDecoding = true
@@ -257,9 +225,6 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
         statusText = "Decoding and analyzing audio..."
         metrics = null
         audioInfo = null
-
-        timerJob?.cancel()
-        decodingJob?.cancel()
 
         timerJob = viewModelScope.launch {
             while (isActive && isDecoding) {
@@ -282,6 +247,38 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
         decodingJob = viewModelScope.launch(Dispatchers.Default) {
             val notificationManager = NotificationManagerCompat.from(app)
             try {
+                // Check SQLite cache off the main thread before decoding
+                val precomputedFileHash = if (!dbPausedFlag) {
+                    withContext(Dispatchers.IO) { compute100kHash(app, uri) }
+                } else {
+                    null
+                }
+                if (!forceReanalyze && precomputedFileHash != null) {
+                    val cachedInfo = withContext(Dispatchers.IO) {
+                        dbHelper.getCachedResult(precomputedFileHash)
+                    }
+                    if (cachedInfo != null && !cachedInfo.isOutdated) {
+                        val updatedHistory = withContext(Dispatchers.IO) {
+                            dbHelper.touchEntry(precomputedFileHash, pickedFileName, uri.toString())
+                            dbHelper.getRecentHistory()
+                        }
+                        withContext(Dispatchers.Main) {
+                            audioInfo = cachedInfo
+                            metrics = cachedInfo.lufsMetrics
+                            isCurrentResultOutdated = false
+                            currentAppVersionName = cachedInfo.appVersionName ?: cachedInfo.lufsMetrics?.appVersionName
+                            currentAnalysisDataVersion = cachedInfo.analysisDataVersion
+                            statusText = "Analysis complete!"
+                            hasStarted = true
+                            isDecoding = false
+                            isProcessingPhase = false
+                            progress = 1f
+                            recentHistory = updatedHistory
+                        }
+                        return@launch
+                    }
+                }
+
                 val intent = Intent(app, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 }
@@ -294,7 +291,7 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
 
                 val notificationBuilder = NotificationCompat.Builder(app, channelId)
                     .setSmallIcon(android.R.drawable.stat_sys_download)
-                    .setContentTitle("Analyzing $fileName")
+                    .setContentTitle("Analyzing $pickedFileName")
                     .setContentText("Decoding audio...")
                     .setPriority(NotificationCompat.PRIORITY_LOW)
                     .setOngoing(true)
@@ -373,30 +370,27 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
                             appVersionName = BuildConfig.VERSION_NAME
                         )
 
-                        audioInfo = finalInfo
-                        metrics = finalInfo.lufsMetrics
-                        isCurrentResultOutdated = false
-                        currentAppVersionName = BuildConfig.VERSION_NAME
-                        currentAnalysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION
-                        statusText = "Analysis complete!"
-
-                        if (!dbPausedFlag) {
-                            val fileHash = precomputedFileHash ?: compute100kHash(app, uri)
-                            if (fileHash != null) {
-                                dbHelper.saveResult(fileHash, fileName, uri.toString(), finalInfo)
+                        val updatedHistory = if (!dbPausedFlag) {
+                            withContext(Dispatchers.IO) {
+                                val fileHash = precomputedFileHash ?: compute100kHash(app, uri)
+                                if (fileHash != null) {
+                                    dbHelper.saveResult(fileHash, pickedFileName, uri.toString(), finalInfo)
+                                }
+                                dbHelper.getRecentHistory()
                             }
+                        } else {
+                            null
+                        }
 
-                            finalInfo.lufsMetrics?.let { m ->
-                                historyManager.saveEntry(
-                                    fileName = fileName,
-                                    fileUri = uri.toString(),
-                                    metrics = m,
-                                    processingTimeMs = totalProcessTime,
-                                    analysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION,
-                                    appVersionCode = BuildConfig.VERSION_CODE,
-                                    appVersionName = BuildConfig.VERSION_NAME
-                                )
-                                loadHistory()
+                        withContext(Dispatchers.Main) {
+                            audioInfo = finalInfo
+                            metrics = finalInfo.lufsMetrics
+                            isCurrentResultOutdated = false
+                            currentAppVersionName = BuildConfig.VERSION_NAME
+                            currentAnalysisDataVersion = CURRENT_ANALYSIS_DATA_VERSION
+                            statusText = "Analysis complete!"
+                            if (updatedHistory != null) {
+                                recentHistory = updatedHistory
                             }
                         }
 
@@ -413,7 +407,9 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     },
                     onFailure = { error ->
-                        statusText = "Error: ${error.message}"
+                        withContext(Dispatchers.Main) {
+                            statusText = "Error: ${error.message}"
+                        }
 
                         notificationBuilder.setContentText("Error: ${error.message}")
                             .setSmallIcon(android.R.drawable.stat_notify_error)
@@ -429,8 +425,10 @@ class AudioViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
 
-                isDecoding = false
-                isProcessingPhase = false
+                withContext(Dispatchers.Main) {
+                    isDecoding = false
+                    isProcessingPhase = false
+                }
             } catch (e: CancellationException) {
                 try {
                     notificationManager.cancel(notificationId)

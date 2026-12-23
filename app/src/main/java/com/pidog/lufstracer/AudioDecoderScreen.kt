@@ -107,19 +107,6 @@ fun AudioDecoderScreen(
         KeepScreenOn()
     }
 
-    val recentFileEntries = viewModel.recentHistory.map { entry ->
-        FileHistoryEntry(
-            id = entry.id,
-            fileName = entry.fileName,
-            timestamp = entry.timestamp,
-            integratedLufs = entry.metrics.integrated,
-            truePeak = entry.metrics.truePeak,
-            processingTimeMs = entry.processingTimeMs,
-            appVersionName = entry.appVersionName,
-            isOutdated = entry.isOutdated
-        )
-    }
-
     if (viewMode != ChartViewMode.NONE && currentMetrics != null && viewMode.isAvailableFor(currentMetrics)) {
         ChartViewModeScreen(
             mode = viewMode,
@@ -220,7 +207,7 @@ fun AudioDecoderScreen(
             if (!viewModel.hasStarted) {
                 DecoderIdleScreen(
                     modifier = Modifier.padding(innerPadding),
-                    recentFiles = recentFileEntries,
+                    recentFiles = viewModel.recentHistory,
                     onPickAudioClick = onPickFile,
                     onHistoryItemClick = { entry ->
                         viewModel.selectHistoryItem(entry.id)
