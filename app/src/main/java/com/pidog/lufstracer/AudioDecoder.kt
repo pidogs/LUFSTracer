@@ -293,7 +293,21 @@ class AudioDecoder(private val context: Context) {
         onCalculatingMetrics: () -> Unit = {},
         onProgress: (Float) -> Unit = {}
     ): Result<DecodedAudioInfo> = withContext(Dispatchers.IO) {
-        // Fast path 1: direct streaming for standard 16-bit PCM WAV (skips codec overhead)
+        // Fast path 1: in-process native FFmpeg decoder + C++17/NEON DSP (zero JNI audio copies)
+        // Handles M4A/AAC, MP3, FLAC, OGG/WebM/Opus, WAV (16/24/32-bit int & float), AIFF, AC3/EAC3.
+        if (NativeAudioDecoder.isAvailable) {
+            try {
+                val nativeResult = tryAnalyzeWithFfmpegNative(uri, analyzeAllChannels, onCalculatingMetrics, onProgress)
+                if (nativeResult != null) return@withContext Result.success(nativeResult)
+            } catch (e: CancellationException) {
+                Log.d(TAG, "Native FFmpeg+DSP analysis cancelled")
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Native FFmpeg+DSP path failed, falling back: ${e.message}")
+            }
+        }
+
+        // Fallback fast path 2: direct Kotlin streaming for standard 16-bit PCM WAV
         try {
             val wavResult = tryDecodeWavPcm16(uri, analyzeAllChannels, onCalculatingMetrics, onProgress)
             if (wavResult != null) return@withContext Result.success(wavResult)
@@ -301,20 +315,7 @@ class AudioDecoder(private val context: Context) {
             Log.d(TAG, "WAV decode cancelled")
             throw e
         } catch (e: Exception) {
-            Log.d(TAG, "WAV fast path unavailable, trying FFmpeg: ${e.message}")
-        }
-
-        // Fast path 2: in-process native FFmpeg decoder (M4A/AAC, MP3, FLAC, OGG/WebM/Opus, 24/32-bit WAV, etc.)
-        if (NativeAudioDecoder.isAvailable) {
-            try {
-                val nativeResult = tryDecodeWithFfmpeg(uri, analyzeAllChannels, onCalculatingMetrics, onProgress)
-                if (nativeResult != null) return@withContext Result.success(nativeResult)
-            } catch (e: CancellationException) {
-                Log.d(TAG, "FFmpeg decode cancelled")
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "FFmpeg decode failed, falling back to MediaCodec: ${e.message}")
-            }
+            Log.d(TAG, "WAV fast path unavailable, falling back to MediaCodec: ${e.message}")
         }
 
         decodeWithMediaCodec(uri, analyzeAllChannels, onCalculatingMetrics, onProgress)
@@ -441,12 +442,12 @@ class AudioDecoder(private val context: Context) {
         }
     }
 
-    private suspend fun tryDecodeWithFfmpeg(
+    private suspend fun tryAnalyzeWithFfmpegNative(
         uri: Uri,
         analyzeAllChannels: Boolean,
         onCalculatingMetrics: () -> Unit,
         onProgress: (Float) -> Unit
-    ): DecodedAudioInfo? = withContext(Dispatchers.IO) {
+    ): DecodedAudioInfo? = withContext(Dispatchers.Default) {
         val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@withContext null
         val session = pfd.use { descriptor ->
             val fileSize = descriptor.statSize.takeIf { it > 0L } ?: -1L
@@ -460,98 +461,54 @@ class AudioDecoder(private val context: Context) {
             val channelList = AudioChannelMapper.getChannelsFromMask(streamInfo.channelMask, channelCount)
             val layoutName = formatLayoutName(channelCount, channelList)
 
-            val analyzer = LufsAnalyzer(sampleRate, channelCount, channelList, analyzeAllChannels)
-
-            // Fixed-memory recycling pool (4 x 1 MB floats = 4 MB) to avoid GC churn
-            val freeBuffers = Channel<FloatArray>(POOL_SIZE)
-            repeat(POOL_SIZE) { freeBuffers.trySend(FloatArray(PCM_CHUNK_SAMPLES)) }
-            val filledBuffers = Channel<PcmChunk>(POOL_SIZE)
-
+            // Process ~4 seconds of audio per native step (~3-8 ms wall time) for instant cancellation
+            // and smooth 50 ms progress reporting with minimal JNI overhead.
+            val stepFrames = (sampleRate * 4).coerceIn(32_768, 524_288)
             val startNs = System.nanoTime()
-            var nativeDecodeNs = 0L
-            var analyzerTimeNs = 0L
-            val expectedTotalFrames = if (streamInfo.durationUs > 0L) {
-                (streamInfo.durationUs.toDouble() / 1_000_000.0) * sampleRate.toDouble()
-            } else {
-                0.0
-            }
+            var lastProgressNs = startNs
 
-            val analyzerJob = launch(Dispatchers.Default) {
-                var analyzedFrames = 0L
-                var lastProgressNs = System.nanoTime()
-                try {
-                    for (chunk in filledBuffers) {
-                        ensureActive()
-                        val t0 = System.nanoTime()
-                        chunk.floatData?.let { buf ->
-                            analyzer.processSamples(buf, chunk.count)
-                            freeBuffers.trySend(buf)
-                        }
-                        analyzerTimeNs += System.nanoTime() - t0
-                        analyzedFrames += (chunk.count / channelCount).toLong()
+            while (true) {
+                coroutineContext.ensureActive()
+                val status = decoder.analyzeStep(stepFrames)
+                if (status < 0) return@withContext null
+                if (status == 0) break
 
-                        val nowNs = System.nanoTime()
-                        if (nowNs - lastProgressNs >= PROGRESS_INTERVAL_NS) {
-                            val progressVal = when {
-                                chunk.progressHint >= 0f -> chunk.progressHint
-                                expectedTotalFrames > 0.0 ->
-                                    (analyzedFrames.toDouble() / expectedTotalFrames).toFloat().coerceIn(0f, 0.999f)
-                                else -> -1f
-                            }
-                            if (progressVal >= 0f) {
-                                onProgress(progressVal)
-                                lastProgressNs = nowNs
-                            }
-                        }
+                val nowNs = System.nanoTime()
+                if (nowNs - lastProgressNs >= PROGRESS_INTERVAL_NS) {
+                    val progressVal = decoder.getProgress()
+                    if (progressVal >= 0f) {
+                        onProgress(progressVal)
+                        lastProgressNs = nowNs
                     }
-                } finally {
-                    freeBuffers.close()
                 }
             }
 
-            var totalSamples = 0L
-            try {
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val floatBuf = freeBuffers.receive()
-                    val t0 = System.nanoTime()
-                    val readCount = decoder.readFloats(floatBuf, floatBuf.size)
-                    nativeDecodeNs += System.nanoTime() - t0
-
-                    if (readCount <= 0) {
-                        freeBuffers.trySend(floatBuf)
-                        break
-                    }
-                    totalSamples += readCount
-                    val hint = decoder.getProgress()
-                    filledBuffers.send(PcmChunk(null, floatBuf, readCount, hint))
-                }
-
-                filledBuffers.close()
-                analyzerJob.join()
-            } catch (e: Throwable) {
-                filledBuffers.close()
-                analyzerJob.cancel()
-                throw e
-            }
-
-            if (totalSamples == 0L) return@withContext null
+            val nativeResults = decoder.collectResults()
+            if (nativeResults.totalFrames <= 0L) return@withContext null
 
             onProgress(1.0f)
             onCalculatingMetrics()
-            val metrics = analyzer.calculateMetrics()
-            val totalFrames = totalSamples / channelCount
-            val durationSeconds = totalFrames.toDouble() / sampleRate.toDouble()
+
+            val tCalc0 = System.nanoTime()
+            val analyzer = LufsAnalyzer(sampleRate, channelCount, channelList, analyzeAllChannels)
+            val metrics = analyzer.calculateMetricsFromNative(
+                chPowers = nativeResults.channelPowers,
+                truePeakLin = nativeResults.truePeakLin,
+                samplePeakLin = nativeResults.samplePeakLin
+            )
+            val calcMs = (System.nanoTime() - tCalc0) / 1_000_000L
+
+            val durationSeconds = nativeResults.totalFrames.toDouble() / sampleRate.toDouble()
             val durationUs = (durationSeconds * 1_000_000.0).toLong()
-            val totalPcmBytes = totalSamples * 4L // 32-bit float PCM decoded stream
+            val totalPcmBytes = nativeResults.totalFrames * channelCount.toLong() * 4L
             metrics.duration = durationSeconds
 
             val totalMs = (System.nanoTime() - startNs) / 1_000_000L
             Log.d(
                 TAG,
-                "FFmpeg (${streamInfo.codecLabel}) done: total=${totalMs}ms, " +
-                    "nativeDecode=${nativeDecodeNs / 1_000_000L}ms, dsp=${analyzerTimeNs / 1_000_000L}ms, " +
-                    "frames=$totalFrames"
+                "FFmpeg+NativeDSP (${streamInfo.codecLabel}) done: total=${totalMs}ms, " +
+                    "nativeDecode=${nativeResults.decodeMs}ms, nativeDsp=${nativeResults.dspMs}ms, " +
+                    "calcMetrics=${calcMs}ms, frames=${nativeResults.totalFrames}"
             )
 
             DecodedAudioInfo(

@@ -10,12 +10,21 @@ internal data class NativeAudioStreamInfo(
     val codecLabel: String
 )
 
+internal class NativeDspResults(
+    val channelPowers: Array<DoubleArray>,
+    val truePeakLin: DoubleArray,
+    val samplePeakLin: DoubleArray,
+    val totalFrames: Long,
+    val decodeMs: Long,
+    val dspMs: Long
+)
+
 /**
- * JNI bridge to our stripped, audio-only FFmpeg native decoder (`liblufs_ffmpeg.so`).
+ * JNI bridge to our stripped audio-only FFmpeg decoder + native C++17/NEON ITU-R BS.1770 DSP core
+ * (`liblufs_ffmpeg.so`).
  *
- * Reads directly from an Android [android.os.ParcelFileDescriptor] file descriptor via a custom
- * `AVIOContext` (`pread64`/`lseek64`) and outputs normalized interleaved 32-bit floats in large
- * chunks so JNI crossing overhead is negligible (~1,600 calls for an 82-minute file).
+ * Decoding and K-weighting/TruePeak run together inside C++ with zero per-chunk JNI audio copies;
+ * only the final 400 ms per-channel block powers and linear peaks cross JNI at completion.
  */
 internal object NativeAudioDecoder {
     private const val TAG = "NativeAudioDecoder"
@@ -24,7 +33,7 @@ internal object NativeAudioDecoder {
         System.loadLibrary("lufs_ffmpeg")
         true
     } catch (e: UnsatisfiedLinkError) {
-        Log.w(TAG, "liblufs_ffmpeg.so unavailable, will fall back to MediaCodec: ${e.message}")
+        Log.w(TAG, "liblufs_ffmpeg.so unavailable, will fall back to Kotlin/MediaCodec: ${e.message}")
         false
     } catch (e: SecurityException) {
         Log.w(TAG, "Unable to load liblufs_ffmpeg.so: ${e.message}")
@@ -56,16 +65,49 @@ internal object NativeAudioDecoder {
         val info: NativeAudioStreamInfo
     ) : AutoCloseable {
 
-        fun readFloats(dst: FloatArray, maxSamples: Int = dst.size): Int {
+        /**
+         * Decodes and runs native DSP on at least [targetFrames] frames.
+         * Returns `1` if more audio remains, `0` on EOF, or `< 0` on error.
+         */
+        fun analyzeStep(targetFrames: Int): Int {
             val h = handle
             if (h == 0L) return 0
-            return nativeReadFloats(h, dst, maxSamples)
+            return nativeAnalyzeStep(h, targetFrames)
         }
 
         fun getProgress(): Float {
             val h = handle
             if (h == 0L) return -1f
             return nativeGetProgress(h)
+        }
+
+        fun collectResults(): NativeDspResults {
+            val h = handle
+            if (h == 0L) {
+                return NativeDspResults(
+                    channelPowers = Array(info.channelCount) { DoubleArray(0) },
+                    truePeakLin = DoubleArray(info.channelCount),
+                    samplePeakLin = DoubleArray(info.channelCount),
+                    totalFrames = 0L,
+                    decodeMs = 0L,
+                    dspMs = 0L
+                )
+            }
+            val chPowers = Array(info.channelCount) { ch ->
+                nativeGetChannelPowers(h, ch) ?: DoubleArray(0)
+            }
+            val tp = nativeGetTruePeakLin(h) ?: DoubleArray(info.channelCount)
+            val sp = nativeGetSamplePeakLin(h) ?: DoubleArray(info.channelCount)
+            val totalFrames = nativeGetTotalFrames(h)
+            val timings = nativeGetTimingMs(h)
+            return NativeDspResults(
+                channelPowers = chPowers,
+                truePeakLin = tp,
+                samplePeakLin = sp,
+                totalFrames = totalFrames,
+                decodeMs = timings?.getOrNull(0) ?: 0L,
+                dspMs = timings?.getOrNull(1) ?: 0L
+            )
         }
 
         override fun close() {
@@ -80,7 +122,12 @@ internal object NativeAudioDecoder {
     private external fun nativeOpen(fd: Int, fileSize: Long): Long
     private external fun nativeGetStreamInfo(handle: Long): LongArray?
     private external fun nativeGetCodecLabel(handle: Long): String
-    private external fun nativeReadFloats(handle: Long, dst: FloatArray, maxSamples: Int): Int
+    private external fun nativeAnalyzeStep(handle: Long, targetFrames: Int): Int
     private external fun nativeGetProgress(handle: Long): Float
+    private external fun nativeGetTotalFrames(handle: Long): Long
+    private external fun nativeGetTimingMs(handle: Long): LongArray?
+    private external fun nativeGetChannelPowers(handle: Long, ch: Int): DoubleArray?
+    private external fun nativeGetTruePeakLin(handle: Long): DoubleArray?
+    private external fun nativeGetSamplePeakLin(handle: Long): DoubleArray?
     private external fun nativeClose(handle: Long)
 }

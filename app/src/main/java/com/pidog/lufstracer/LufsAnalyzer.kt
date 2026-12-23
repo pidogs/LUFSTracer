@@ -523,7 +523,52 @@ class LufsAnalyzer(
     // ── Final metrics ─────────────────────────────────────────────────────────
 
     fun calculateMetrics(): LufsMetrics {
-        val powers = powers400ms.toDoubleArray()
+        val chPowers = Array(channelCount) { ch -> channelPowers400ms[ch].toDoubleArray() }
+        val overallPowers = powers400ms.toDoubleArray()
+        val tpPerCh = truePeakDetector.getTruePeakDb()
+        val spPerCh = truePeakDetector.getSamplePeakDb()
+        return buildFinalMetrics(overallPowers, chPowers, tpPerCh, spPerCh)
+    }
+
+    /**
+     * Computes final [LufsMetrics] from per-channel 400 ms block powers and linear peaks
+     * produced by the native C++ DSP core, reusing the exact same gating, histogram,
+     * short-term, and channel-weighting logic as [calculateMetrics].
+     */
+    fun calculateMetricsFromNative(
+        chPowers: Array<DoubleArray>,
+        truePeakLin: DoubleArray,
+        samplePeakLin: DoubleArray
+    ): LufsMetrics {
+        val numBlocks = if (chPowers.isNotEmpty()) chPowers[0].size else 0
+        if (numBlocks == 0) return emptyMetrics()
+
+        val overallPowers = DoubleArray(numBlocks)
+        for (i in 0 until numBlocks) {
+            var weightedSum = 0.0
+            for (ch in 0 until channelCount) {
+                weightedSum += chPowers[ch][i] * weights[ch]
+            }
+            overallPowers[i] = weightedSum
+        }
+
+        val tpPerCh = DoubleArray(channelCount) { ch ->
+            val v = truePeakLin.getOrElse(ch) { 0.0 }
+            if (v > 0.0) 20.0 * log10(v) else Double.NEGATIVE_INFINITY
+        }
+        val spPerCh = DoubleArray(channelCount) { ch ->
+            val v = samplePeakLin.getOrElse(ch) { 0.0 }
+            if (v > 0.0) 20.0 * log10(v) else Double.NEGATIVE_INFINITY
+        }
+        return buildFinalMetrics(overallPowers, chPowers, tpPerCh, spPerCh)
+    }
+
+    private fun buildFinalMetrics(
+        powers: DoubleArray,
+        chPowers: Array<DoubleArray>,
+        tpPerCh: DoubleArray,
+        spPerCh: DoubleArray
+    ): LufsMetrics {
         if (powers.isEmpty()) return emptyMetrics()
 
         val (integrated, relThreshold) = computeGatedLoudnessWithThreshold(powers)
@@ -536,16 +581,14 @@ class LufsAnalyzer(
         val maxval = histogram.lastOrNull()?.rangeStartDb ?: 0
         val lra = computeLra(stValues)
 
-        val tpPerCh = truePeakDetector.getTruePeakDb()
-        val spPerCh = truePeakDetector.getSamplePeakDb()
         val tpDb = tpPerCh.max()
         val samplePeakDb = spPerCh.max()
 
         val channelMetrics = List(channelCount) { ch ->
-            val chPowers = channelPowers400ms[ch].toDoubleArray()
-            val chIntegrated = computeGatedLoudness(chPowers)
-            val chMomentary = computeMomentaryMax(chPowers)
-            val chStValues = computeShortTermValues(chPowers)
+            val cp = chPowers[ch]
+            val chIntegrated = computeGatedLoudness(cp)
+            val chMomentary = computeMomentaryMax(cp)
+            val chStValues = computeShortTermValues(cp)
             val chShortTerm = if (chStValues.isNotEmpty()) chStValues.max() else chIntegrated
 
             ChannelLoudness(
@@ -560,6 +603,12 @@ class LufsAnalyzer(
             )
         }
 
+        val lrShift = if (channelCount >= 2 && chPowers[0].isNotEmpty() && chPowers[1].isNotEmpty()) {
+            computeGatedLoudness(chPowers[1]) - computeGatedLoudness(chPowers[0])
+        } else {
+            0.0
+        }
+
         return LufsMetrics(
             integrated = integrated,
             truePeak = tpDb,
@@ -570,7 +619,7 @@ class LufsAnalyzer(
             psr = tpDb - shortTerm,
             relativeThreshold = relThreshold,
             samplePeak = samplePeakDb,
-            leftRightShift = calculateLrShift(),
+            leftRightShift = lrShift,
             channelMetrics = channelMetrics,
             shortTermHistogram = histogram,
             shortTermTimeline = shortTermTimeline,
