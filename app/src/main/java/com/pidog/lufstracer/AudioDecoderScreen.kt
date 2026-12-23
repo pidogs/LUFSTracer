@@ -27,12 +27,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 
-private enum class FullscreenChart {
-    NONE,
-    TIMELINE,
-    HISTOGRAM
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("MissingPermission")
 @Composable
@@ -45,28 +39,18 @@ fun AudioDecoderScreen(
     var showClearDbDialog by remember { mutableStateOf(false) }
 
     val currentMetrics = viewModel.metrics
-    var fullscreenChart by remember { mutableStateOf(FullscreenChart.NONE) }
-    val timelineState = rememberLufsTimelineState(currentMetrics)
-    val histogramState = rememberLufsHistogramState(currentMetrics)
+    var viewMode by remember { mutableStateOf(ChartViewMode.NONE) }
+    val timelineState = rememberChartViewState(currentMetrics)
+    val histogramState = rememberChartViewState(currentMetrics)
 
-    LaunchedEffect(currentMetrics) {
-        when (fullscreenChart) {
-            FullscreenChart.TIMELINE -> {
-                if (currentMetrics == null || currentMetrics.shortTermTimeline.isEmpty()) {
-                    fullscreenChart = FullscreenChart.NONE
-                }
-            }
-            FullscreenChart.HISTOGRAM -> {
-                if (currentMetrics == null || currentMetrics.shortTermHistogram.isEmpty()) {
-                    fullscreenChart = FullscreenChart.NONE
-                }
-            }
-            FullscreenChart.NONE -> Unit
+    LaunchedEffect(currentMetrics, viewMode) {
+        if (viewMode != ChartViewMode.NONE && !viewMode.isAvailableFor(currentMetrics)) {
+            viewMode = ChartViewMode.NONE
         }
     }
 
-    // Intercept system back button to return to home screen (unless exiting a fullscreen chart)
-    BackHandler(enabled = viewModel.hasStarted && fullscreenChart == FullscreenChart.NONE) {
+    // Intercept system back button to return to home screen (unless exiting View Mode)
+    BackHandler(enabled = viewModel.hasStarted && viewMode == ChartViewMode.NONE) {
         viewModel.resetToHome()
     }
 
@@ -75,7 +59,7 @@ fun AudioDecoderScreen(
     ) { result ->
         val uri = result.data?.data
         if (uri != null) {
-            fullscreenChart = FullscreenChart.NONE
+            viewMode = ChartViewMode.NONE
             viewModel.startDecoding(uri)
         }
     }
@@ -136,30 +120,18 @@ fun AudioDecoderScreen(
         )
     }
 
-    when {
-        fullscreenChart == FullscreenChart.TIMELINE &&
-            currentMetrics != null &&
-            currentMetrics.shortTermTimeline.isNotEmpty() -> {
-            FullscreenLufsTimelineScreen(
-                fileName = viewModel.fileName,
-                metrics = currentMetrics,
-                state = timelineState,
-                onExitFullscreen = { fullscreenChart = FullscreenChart.NONE },
-                modifier = modifier
-            )
-        }
-        fullscreenChart == FullscreenChart.HISTOGRAM &&
-            currentMetrics != null &&
-            currentMetrics.shortTermHistogram.isNotEmpty() -> {
-            FullscreenLufsHistogramScreen(
-                fileName = viewModel.fileName,
-                metrics = currentMetrics,
-                state = histogramState,
-                onExitFullscreen = { fullscreenChart = FullscreenChart.NONE },
-                modifier = modifier
-            )
-        }
-        else -> {
+    if (viewMode != ChartViewMode.NONE && currentMetrics != null && viewMode.isAvailableFor(currentMetrics)) {
+        ChartViewModeScreen(
+            mode = viewMode,
+            fileName = viewModel.fileName,
+            metrics = currentMetrics,
+            timelineState = timelineState,
+            histogramState = histogramState,
+            onSwitchMode = { nextMode -> viewMode = nextMode },
+            onExitFullscreen = { viewMode = ChartViewMode.NONE },
+            modifier = modifier
+        )
+    } else {
         Scaffold(
             topBar = {
                 TopAppBar(
@@ -276,14 +248,13 @@ fun AudioDecoderScreen(
                     onPickNewAudioClick = onPickFile,
                     onCancelClick = { viewModel.cancelDecoding() },
                     onReanalyzeClick = {
-                        fullscreenChart = FullscreenChart.NONE
+                        viewMode = ChartViewMode.NONE
                         viewModel.reanalyzeCurrentFile()
                     },
-                    onExpandTimelineFullscreen = { fullscreenChart = FullscreenChart.TIMELINE },
-                    onExpandHistogramFullscreen = { fullscreenChart = FullscreenChart.HISTOGRAM }
+                    onExpandTimelineFullscreen = { viewMode = ChartViewMode.TIMELINE },
+                    onExpandHistogramFullscreen = { viewMode = ChartViewMode.HISTOGRAM }
                 )
             }
-        }
         }
     }
 

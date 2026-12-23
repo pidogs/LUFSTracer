@@ -65,8 +65,8 @@ fun MetricCard(label: String, value: String, modifier: Modifier = Modifier) {
 fun LoudnessTabs(
     metrics: LufsMetrics,
     channelList: List<ChannelMetadata>?,
-    timelineState: LufsTimelineState,
-    histogramState: LufsHistogramState,
+    timelineState: ChartViewState,
+    histogramState: ChartViewState,
     onExpandTimelineFullscreen: () -> Unit,
     onExpandHistogramFullscreen: () -> Unit
 ) {
@@ -126,8 +126,8 @@ fun LoudnessTabs(
 @Composable
 fun CombinedMetricsGrid(
     metrics: LufsMetrics,
-    timelineState: LufsTimelineState,
-    histogramState: LufsHistogramState,
+    timelineState: ChartViewState,
+    histogramState: ChartViewState,
     onExpandTimelineFullscreen: () -> Unit,
     onExpandHistogramFullscreen: () -> Unit
 ) {
