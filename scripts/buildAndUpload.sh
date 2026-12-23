@@ -11,6 +11,8 @@ cd "$PROJECT_ROOT"
 in_nix_dev_shell() {
     [ -n "${JAVA_HOME:-}" ] &&
         [ -x "$JAVA_HOME/bin/jlink" ] &&
+        [ -n "${ANDROID_NDK_ROOT:-}" ] &&
+        [ -d "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt" ] &&
         [[ "${GRADLE_OPTS:-}" == *"android.aapt2FromMavenOverride="* ]]
 }
 
@@ -30,6 +32,12 @@ elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -f "$ANDROID_SDK_ROOT/platform-tools/ad
 else
     echo "❌ Could not find adb executable." >&2
     exit 1
+fi
+
+FFMPEG_CHECK="$PROJECT_ROOT/app/src/main/cpp/third_party/ffmpeg/arm64-v8a/lib"
+if [ ! -f "$FFMPEG_CHECK/libavformat.a" ] || [ ! -f "$FFMPEG_CHECK/libswresample.a" ]; then
+    echo "==> Prebuilt FFmpeg libraries not found; building audio-only FFmpeg..."
+    "$PROJECT_ROOT/scripts/buildFfmpegAndroid.sh"
 fi
 
 echo "==> Building debug APK..."
