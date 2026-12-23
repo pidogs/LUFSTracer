@@ -63,6 +63,11 @@ class LufsTimelineSeries(
         yBounds = computeSmartYBounds(samples, integratedLufs)
     }
 
+    fun yBoundsForTarget(targetLufs: Float?): YAxisBounds {
+        if (targetLufs == null) return yBounds
+        return computeSmartYBounds(samples, integratedLufs, targetLufs = targetLufs)
+    }
+
     val effectiveDurationSeconds: Double
         get() {
             val inferred = if (samples.isEmpty()) 0.0 else startOffsetSeconds + (samples.size - 1) * stepSeconds + startOffsetSeconds
@@ -191,7 +196,8 @@ class LufsTimelineSeries(
 fun computeSmartYBounds(
     samples: FloatArray,
     integratedLufs: Double,
-    silenceFloorDb: Float = -60f
+    silenceFloorDb: Float = -60f,
+    targetLufs: Float? = null
 ): YAxisBounds {
     val active = ArrayList<Float>(samples.size)
     for (v in samples) {
@@ -217,6 +223,17 @@ fun computeSmartYBounds(
     }
 
     var rawMin = min(p02 - 3.0f, intFloat - 6.0f)
+    if (targetLufs != null && targetLufs.isFinite()) {
+        val clampedTarget = targetLufs.coerceIn(-70f, 0f)
+        if (clampedTarget in (rawMin - 16f)..(rawMax + 16f)) {
+            rawMax = max(rawMax, clampedTarget + 1.5f)
+            rawMin = min(rawMin, clampedTarget - 1.5f)
+            if (signalTop <= -1.0f && clampedTarget <= -1.0f && rawMax > 0f) {
+                rawMax = 0f
+            }
+        }
+    }
+
     if (rawMax - rawMin < 12f) {
         val deficit = 12f - (rawMax - rawMin)
         rawMin -= deficit * 0.7f

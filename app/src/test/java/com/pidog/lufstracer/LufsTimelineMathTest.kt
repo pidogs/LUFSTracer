@@ -115,4 +115,17 @@ class LufsTimelineMathTest {
         assertEquals("1:12:05.3", formatTimelineTimestamp(4325.3, 5400.0, showTenths = true))
         assertEquals("05:12", formatTimelineTimestamp(312.0, 600.0))
     }
+
+    @Test
+    fun smartYBounds_includesNearbyTargetLufsWithoutSquashingDistantTarget() {
+        // Quiet sermon peaking around -18 LUFS: -14 target should be included in Y-axis bounds
+        val quietSpeech = FloatArray(1000) { i -> -22.0f + 4.0f * sin(i * 0.05).toFloat() }
+        val boundsWithTarget = computeSmartYBounds(quietSpeech, integratedLufs = -21.0, targetLufs = -14.0f)
+        assertTrue("Expected -14 target to fit inside [${boundsWithTarget.minDb}, ${boundsWithTarget.maxDb}]", -14.0f in boundsWithTarget.minDb..boundsWithTarget.maxDb)
+
+        // Ultra-quiet ambient recording around -50 LUFS: -14 target is too distant and should not squash the axis
+        val roomTone = FloatArray(1000) { i -> -50.0f + 2.0f * sin(i * 0.05).toFloat() }
+        val boundsRoomTone = computeSmartYBounds(roomTone, integratedLufs = -50.0, targetLufs = -14.0f)
+        assertTrue("Distant target should not stretch maxDb up to -14, got ${boundsRoomTone.maxDb}", boundsRoomTone.maxDb < -25.0f)
+    }
 }

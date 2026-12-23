@@ -7,11 +7,14 @@ import android.content.pm.ActivityInfo
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -20,15 +23,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
@@ -57,6 +63,7 @@ class LufsTimelineState {
     var zoom by mutableFloatStateOf(1f)
     var viewStartFraction by mutableFloatStateOf(0f) // [0f, 1f - 1f/zoom]
     var selectedTimeSec by mutableStateOf<Double?>(null)
+    var targetLufs by mutableStateOf<Float?>(-14f)
 
     fun resetZoom() {
         zoom = 1f
@@ -107,6 +114,92 @@ private enum class TimelineGestureMode {
     RELEASED_TO_SCROLL
 }
 
+private data class TargetLufsPreset(
+    val lufs: Float?,
+    val shortLabel: String,
+    val menuLabel: String
+)
+
+private val TARGET_LUFS_PRESETS = listOf(
+    TargetLufsPreset(-14f, "-14", "-14 LUFS · Streaming / YouTube"),
+    TargetLufsPreset(-16f, "-16", "-16 LUFS · Apple / Podcast"),
+    TargetLufsPreset(-23f, "-23", "-23 LUFS · Broadcast (EBU R128)"),
+    TargetLufsPreset(null, "Off", "Off")
+)
+
+private fun targetReferenceColor(surfaceColor: Color): Color {
+    return if (surfaceColor.luminance() < 0.5f) {
+        Color(0xFF4ADE80)
+    } else {
+        Color(0xFF15803D)
+    }
+}
+
+@Composable
+private fun TargetLufsSelector(
+    targetLufs: Float?,
+    onSelectTarget: (Float?) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val colorScheme = MaterialTheme.colorScheme
+    val accentColor = targetReferenceColor(colorScheme.surface)
+    val activeLabel = TARGET_LUFS_PRESETS.firstOrNull { it.lufs == targetLufs }?.shortLabel
+        ?: targetLufs?.let { "${it.toInt()}" }
+        ?: "Off"
+
+    Box {
+        TextButton(
+            onClick = { expanded = true },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            modifier = Modifier.height(32.dp)
+        ) {
+            if (targetLufs != null) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(accentColor)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+            }
+            Text(
+                text = if (targetLufs != null) "Target $activeLabel" else "Target Off",
+                fontSize = 12.sp,
+                color = if (targetLufs != null) accentColor else colorScheme.onSurfaceVariant,
+                fontWeight = if (targetLufs != null) FontWeight.SemiBold else FontWeight.Normal
+            )
+            Icon(
+                imageVector = Icons.Default.ArrowDropDown,
+                contentDescription = "Select target LUFS",
+                modifier = Modifier.size(16.dp),
+                tint = if (targetLufs != null) accentColor else colorScheme.onSurfaceVariant
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            TARGET_LUFS_PRESETS.forEach { preset ->
+                val isSelected = preset.lufs == targetLufs
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = preset.menuLabel,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (isSelected && preset.lufs != null) accentColor else colorScheme.onSurface
+                        )
+                    },
+                    onClick = {
+                        onSelectTarget(preset.lufs)
+                        expanded = false
+                    }
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun ShortTermTimelineCard(
     metrics: LufsMetrics,
@@ -154,39 +247,51 @@ fun ShortTermTimelineCard(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (isZoomed) {
-                        TextButton(
-                            onClick = { state.resetZoom() },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Reset zoom",
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "${"%.1f".format(state.zoom)}×",
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
+                IconButton(
+                    onClick = onExpandFullscreen,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Fullscreen,
+                        contentDescription = "Fullscreen timeline",
+                        tint = colorScheme.primary
+                    )
+                }
+            }
 
-                    IconButton(
-                        onClick = onExpandFullscreen,
-                        modifier = Modifier.size(36.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TargetLufsSelector(
+                    targetLufs = state.targetLufs,
+                    onSelectTarget = { state.targetLufs = it }
+                )
+
+                if (isZoomed) {
+                    TextButton(
+                        onClick = { state.resetZoom() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Fullscreen,
-                            contentDescription = "Fullscreen timeline",
-                            tint = colorScheme.primary
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Reset zoom",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "${"%.1f".format(state.zoom)}×",
+                            fontSize = 12.sp
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             LufsTimelineCanvas(
                 series = series,
@@ -266,14 +371,26 @@ fun FullscreenLufsTimelineScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val targetDeltaText = state.targetLufs?.let { target ->
+                        val delta = metrics.integrated - target.toDouble()
+                        val sign = if (delta >= 0.0) "+" else ""
+                        " · $sign${"%.1f".format(delta)} dB vs ${target.toInt()}"
+                    } ?: ""
                     Text(
-                        text = "Short-Term LUFS (3 s) · Integrated ${"%.1f".format(metrics.integrated)} LUFS",
+                        text = "Short-Term LUFS (3 s) · Integrated ${"%.1f".format(metrics.integrated)} LUFS$targetDeltaText",
                         style = MaterialTheme.typography.labelSmall,
-                        color = colorScheme.onSurfaceVariant
+                        color = colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    TargetLufsSelector(
+                        targetLufs = state.targetLufs,
+                        onSelectTarget = { state.targetLufs = it }
+                    )
+
                     if (state.selectedTimeSec != null) {
                         TextButton(
                             onClick = { state.clearSelection() },
@@ -387,11 +504,16 @@ private fun LufsTimelineCanvas(
     val gridColor = colorScheme.onSurface.copy(alpha = 0.14f)
     val axisLabelColor = colorScheme.onSurfaceVariant
     val integratedLineColor = colorScheme.error
+    val targetLineColor = targetReferenceColor(colorScheme.surface)
     val crosshairColor = colorScheme.tertiary
     val pillBgColor = colorScheme.surface
     val textMeasurer = rememberTextMeasurer()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+
+    val yBounds = remember(series, state.targetLufs) {
+        series.yBoundsForTarget(state.targetLufs)
+    }
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -587,8 +709,8 @@ private fun LufsTimelineCanvas(
         val plotBottom = size.height - bottomPadPx
         val plotH = (plotBottom - plotTop).coerceAtLeast(1f)
 
-        val yMin = series.yBounds.minDb
-        val yMax = series.yBounds.maxDb
+        val yMin = yBounds.minDb
+        val yMax = yBounds.maxDb
         val ySpan = (yMax - yMin).coerceAtLeast(1f)
 
         fun dbToY(db: Float): Float {
@@ -602,7 +724,7 @@ private fun LufsTimelineCanvas(
         }
 
         // 1. Horizontal Y-axis gridlines & labels
-        for (tickDb in series.yBounds.ticks) {
+        for (tickDb in yBounds.ticks) {
             val y = dbToY(tickDb)
             drawLine(
                 color = gridColor,
@@ -761,7 +883,22 @@ private fun LufsTimelineCanvas(
                 }
             }
 
-            // 5. Integrated LUFS dashed reference line
+            // 5a. Target LUFS reference line (e.g. -14 LUFS)
+            val targetDb = state.targetLufs
+            if (targetDb != null && targetDb in yMin..yMax) {
+                val targetY = dbToY(targetDb)
+                drawLine(
+                    color = targetLineColor,
+                    start = Offset(plotLeft, targetY),
+                    end = Offset(plotRight, targetY),
+                    strokeWidth = 1.25.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(
+                        floatArrayOf(10.dp.toPx(), 4.dp.toPx(), 2.dp.toPx(), 4.dp.toPx())
+                    )
+                )
+            }
+
+            // 5b. Integrated LUFS dashed reference line
             val intDb = series.integratedLufs.toFloat()
             if (intDb in yMin..yMax) {
                 val intY = dbToY(intDb)
@@ -777,7 +914,54 @@ private fun LufsTimelineCanvas(
             }
         }
 
-        // 6. Integrated LUFS badge pill on the right edge (if no crosshair overlaps top)
+        // 6a. Target LUFS badge pill on the left edge (never overlaps INT badge on the right)
+        val targetDb = state.targetLufs
+        if (targetDb != null) {
+            val targetLabelText = when {
+                targetDb > yMax -> "↑ TARGET ${targetDb.toInt()}"
+                targetDb < yMin -> "↓ TARGET ${targetDb.toInt()}"
+                else -> "TARGET ${targetDb.toInt()}"
+            }
+            val targetLabelResult = textMeasurer.measure(
+                text = targetLabelText,
+                style = ComposeTextStyle(
+                    fontSize = 9.sp,
+                    color = targetLineColor,
+                    fontWeight = FontWeight.Bold
+                )
+            )
+            val padH = 4.dp.toPx()
+            val padV = 1.5.dp.toPx()
+            val pillW = targetLabelResult.size.width + padH * 2
+            val pillH = targetLabelResult.size.height + padV * 2
+            val pillX = plotLeft + 4.dp.toPx()
+            val pillY = when {
+                targetDb > yMax -> plotTop + 2.dp.toPx()
+                targetDb < yMin -> plotBottom - pillH - 2.dp.toPx()
+                else -> (dbToY(targetDb) - pillH - 3.dp.toPx())
+                    .coerceIn(plotTop + 2.dp.toPx(), plotBottom - pillH - 2.dp.toPx())
+            }
+
+            drawRoundRect(
+                color = pillBgColor.copy(alpha = 0.88f),
+                topLeft = Offset(pillX, pillY),
+                size = Size(pillW, pillH),
+                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+            )
+            drawRoundRect(
+                color = targetLineColor.copy(alpha = 0.45f),
+                topLeft = Offset(pillX, pillY),
+                size = Size(pillW, pillH),
+                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                style = Stroke(width = 1.dp.toPx())
+            )
+            drawText(
+                textLayoutResult = targetLabelResult,
+                topLeft = Offset(pillX + padH, pillY + padV)
+            )
+        }
+
+        // 6b. Integrated LUFS badge pill on the right edge
         val intDb = series.integratedLufs.toFloat()
         if (intDb in yMin..yMax) {
             val intY = dbToY(intDb)
